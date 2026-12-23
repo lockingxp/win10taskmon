@@ -1,0 +1,59 @@
+[package]
+name = "win10taskmon"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+description = "统一系统监视器：任务管理器与硬件传感器页（Linux 通用；银河麒麟 V10 / 兆芯 KX-7000 为适配案例）"
+license = "MIT"
+readme = "README.md"
+
+[dependencies]
+# 路线 A：iced + tiny-skia 软件渲染（不用 wgpu/Vulkan，适配低配 GPU）
+# 说明：iced 0.14.0 稳定版的软件渲染器为 tiny-skia；vello-cpu 仅存在于未发布的
+# 0.15-dev（master）。任务书要求"按最新实际配置实施"，故锁定稳定版 tiny-skia，
+# 同样满足"纯软件光栅化、绕开 OpenGL 限制"的硬约束。
+iced = { version = "0.14.0", default-features = false, features = [
+    "tiny-skia",
+    "x11",
+    "wayland",
+    "canvas",
+    "thread-pool",
+] }
+# /proc/stat 每核 CPU 时间（user/nice/system/idle/iowait/irq/softirq/steal）
+procfs = "0.18.0"
+# 采样循环的异步延时（thread-pool 后端无内置定时器）
+futures-timer = "3.0"
+# 结束进程（SIGTERM/SIGKILL），复用依赖树中已有的 libc
+libc = "0.2"
+# 剪贴板子模块：X11 协议客户端（采集 CLIPBOARD selection + Super+V 热键 +
+# 粘回时充当 selection owner）；iced x11/wayland 特性已传递引入本 crate
+x11rb = "0.13"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+codegen-units = 1
+
+[package.metadata.deb]
+maintainer = "win10taskmon developers <win10taskmon@local>"
+copyright = "2026, win10taskmon developers"
+depends = "$auto"
+section = "utils"
+priority = "optional"
+maintainer-scripts = "packaging"
+extended-description = """\
+统一系统监视器：任务管理器（每核 CPU 曲线、进程管理、内存/磁盘/网络）\
+与硬件传感器页（温度/风扇/电压，sysfs 直读）。\
+纯标准 Linux 接口（/proc、/sys/class/hwmon、/sys/class/thermal），\
+不绑定特定发行版或 CPU 架构；主进程不执行 \
+modprobe/sensors-detect/rdmsr。\
+"""
+assets = [
+    ["target/release/win10taskmon", "usr/bin/", "755"],
+    ["target/release/taskbar_panel", "usr/bin/", "755"],
+    ["target/release/clipboard_panel", "usr/bin/", "755"],
+    ["packaging/win10taskmon.desktop", "usr/share/applications/", "644"],
+    ["packaging/icon.png", "usr/share/icons/hicolor/256x256/apps/win10taskmon.png", "644"],
+    ["README.md", "usr/share/doc/win10taskmon/", "644"],
+]
