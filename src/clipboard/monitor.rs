@@ -1,0 +1,651 @@
+//! X11 剪贴板监控线程：采集 + Super+V 热键 + 粘回 selection owner。
+//!
+//! 单线程单 X 连接完成三类职责（事件分发不竞争）：
+//! 1. 采集：轮询 CLIPBOARD selection owner，变更时 convert_selection
+//!    抓 TARGETS → 选优（UTF8_STRING 文本 / image/png 图片）→ 读属性
+//!    （含 INCR 增量传输）；FNV 去重后经 store 落盘；
+//! 2. 热键：grab Mod4+V（含大小写/数字/滚动锁 8 种组合），KeyPress 时
+//!    呼出/关闭 clipboard_panel 进程（pidfile 判活）；
+//! 3. 粘回：面板点击条目后经 paste_cmd.json 通知本线程 → 读 blob →
+//!    set_selection_owner 接管 CLIPBOARD（应答 SelectionRequest 提供
+//!    原格式数据）→ xdotool 向焦点窗口发 Ctrl+V。
+//!
+//! 不依赖 xclip（本机未安装），剪贴板协议全程 x11rb 实现。
+
+use super::{paste_cmd_path, ClipKind};
+use crate::taskbar::runtime_dir;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+use x11rb::connection::Connection;
+use x11rb::protocol::Event;
+use x11rb::protocol::xproto::{self, *};
+use x11rb::rust_connection::RustConnection;
+
+/// 线程运行标志（防重复启动）
+static MONITOR_RUNNING: AtomicBool = AtomicBool::new(false);
+/// 停机标志（设置后线程在下一轮退出）
+static MONITOR_STOP: AtomicBool = AtomicBool::new(false);
+
+/// 启动监控线程（幂等：已在运行则忽略）。无 X 环境时线程自行退出。
+pub fn start() {
+    if MONITOR_RUNNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    MONITOR_STOP.store(false, Ordering::SeqCst);
+    std::thread::Builder::new()
+        .name("clipboard-monitor".into())
+        .spawn(run)
+        .ok();
+}
+
+/// 停止监控线程（下一轮循环生效，<150ms）
+pub fn stop() {
+    MONITOR_STOP.store(true, Ordering::SeqCst);
+    MONITOR_RUNNING.store(false, Ordering::SeqCst);
+}
+
+// ---------------- 面板进程管理（热键与主程序选项共用） ----------------
+
+/// 拉起 clipboard_panel（可执行文件与主程序同目录；开发态 target/debug 同理）。
+/// 单实例由面板自身 pidfile 保证，重复启动无副作用。
+pub fn spawn_panel() {
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(_) => return,
+    };
+    let dir = exe.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+    for name in super::panel_exe_names() {
+        let path = dir.join(name);
+        if path.exists() {
+            let _ = std::process::Command::new(path)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+            return;
+        }
+    }
+    let _ = std::process::Command::new("win10taskmon-clipboard-panel")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
+/// 关闭 clipboard_panel：读 pidfile、校验进程名后 SIGTERM（防 pid 复用误杀）
+pub fn stop_panel() {
+    let pid_path = runtime_dir().join("clipboard_panel.pid");
+    if let Ok(s) = std::fs::read_to_string(&pid_path) {
+        if let Ok(pid) = s.trim().parse::<i32>() {
+            let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+            if comm.trim().starts_with("clipboard_panel")
+                || comm.trim().starts_with("win10taskmon-clipboard")
+            {
+                unsafe { libc::kill(pid, libc::SIGTERM) };
+            }
+        }
+    }
+}
+
+fn panel_alive() -> bool {
+    let pid_path = runtime_dir().join("clipboard_panel.pid");
+    if let Ok(s) = std::fs::read_to_string(&pid_path) {
+        if let Ok(pid) = s.trim().parse::<i32>() {
+            let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+            if comm.trim().starts_with("clipboard_panel")
+                || comm.trim().starts_with("win10taskmon-clipboard")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 热键行为：面板在 → 关闭；不在 → 呼出
+fn toggle_panel() {
+    if panel_alive() {
+        stop_panel();
+    } else {
+        spawn_panel();
+    }
+}
+
+// ---------------- 主循环 ----------------
+
+const POLL_MS: u64 = 120;
+/// owner 轮询间隔（每 N 轮检查一次，≈0.6s，对齐原项目轮询节奏）
+const OWNER_POLL_ROUNDS: u32 = 5;
+
+/// 抓取中的状态
+struct Capture {
+    kind: ClipKind,
+    /// INCR 增量传输进行中（true = 后续走 PropertyNotify 分段读）
+    incr: bool,
+    buf: Vec<u8>,
+}
+
+/// 粘回待办：接管所有权后等 250ms 再发 Ctrl+V（给所有权登记留时间）
+struct Paste {
+    data: Vec<u8>,
+    kind: ClipKind,
+    since: Instant,
+}
+
+fn run() {
+    let Ok((conn, screen_idx)) = x11rb::connect(None) else {
+        // 无 X 环境（纯 Wayland 会话等）：静默退出，开关状态复位
+        MONITOR_RUNNING.store(false, Ordering::SeqCst);
+        return;
+    };
+    let conn = conn;
+    let screen = &conn.setup().roots[screen_idx];
+    let root = screen.root;
+
+    // 1x1 隐身窗口：selection owner / 热键事件 / INCR 属性通知的载体
+    let Ok(win) = conn.generate_id() else { return };
+    if conn
+        .create_window(
+            0, // depth：与 parent 一致的默认深度
+            win,
+            root,
+            0,
+            0,
+            1,
+            1,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            screen.root_visual,
+            &CreateWindowAux::new()
+                .event_mask(EventMask::KEY_PRESS | EventMask::PROPERTY_CHANGE),
+        )
+        .is_err()
+    {
+        return;
+    }
+    let _ = conn.flush();
+
+    let atom = |name: &[u8]| -> u32 {
+        conn.intern_atom(false, name)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| r.atom)
+            .unwrap_or(x11rb::NONE)
+    };
+    let a_clipboard = atom(b"CLIPBOARD");
+    let a_targets = atom(b"TARGETS");
+    let a_utf8 = atom(b"UTF8_STRING");
+    let a_string = atom(b"STRING");
+    let a_text = atom(b"TEXT");
+    let a_png = atom(b"image/png");
+    let a_uri = atom(b"text/uri-list");
+    let a_wm_class = atom(b"WM_CLASS");
+    let a_incr = atom(b"INCR");
+    let a_timestamp = atom(b"TIMESTAMP");
+    let a_prop = atom(b"W10TM_CLIP_DATA");
+    if a_clipboard == x11rb::NONE || a_targets == x11rb::NONE || a_utf8 == x11rb::NONE {
+        MONITOR_RUNNING.store(false, Ordering::SeqCst);
+        return;
+    }
+
+    // Super+V 热键（大小写/数字/滚动锁 8 组合全 grab，避免被锁键拦截）；
+    // ModMask 为 x11rb 新式 bitmask 包装，支持与 u16 的 | 运算
+    let keycode_v = find_keycode(&conn, root, 'v');
+    if let Some(kc) = keycode_v {
+        for &lock in &[0u16, 0x02] {
+            for &num in &[0u16, 0x10] {
+                for &scroll in &[0u16, 0x80] {
+                    let _ = conn.grab_key(
+                        false,
+                        root,
+                        ModMask::M4 | lock | num | scroll,
+                        kc,
+                        GrabMode::ASYNC,
+                        GrabMode::ASYNC,
+                    );
+                }
+            }
+        }
+    }
+    let _ = conn.flush();
+
+    let mut last_owner: u32 = x11rb::NONE;
+    let mut capture: Option<Capture> = None;
+    let mut paste: Option<Paste> = None;
+    let mut merge: Option<(u64, Instant)> = None;
+    let mut round: u32 = OWNER_POLL_ROUNDS; // 首轮立即采当前剪贴板
+
+    loop {
+        if MONITOR_STOP.load(Ordering::SeqCst) {
+            break;
+        }
+
+        // ---- 事件分发（KeyPress / SelectionNotify / SelectionRequest /
+        //      SelectionClear / PropertyNotify）----
+        loop {
+            match conn.poll_for_event() {
+                Ok(Some(ev)) => match ev {
+                    Event::KeyPress(ev) => {
+                        // Mod4 (Super) = 0x40；锁键组合已在 state 中出现
+                        if Some(ev.detail) == keycode_v
+                            && (u16::from(ev.state) & 0x40) == 0x40
+                        {
+                            toggle_panel();
+                        }
+                    }
+                    Event::SelectionNotify(ev) if ev.requestor == win => {
+                        on_selection_notify(
+                            &conn,
+                            win,
+                            ev,
+                            a_utf8,
+                            a_string,
+                            a_text,
+                            a_png,
+                            a_uri,
+                            a_incr,
+                            a_prop,
+                            &mut capture,
+                            &mut merge,
+                        );
+                    }
+                    Event::SelectionRequest(ev) => {
+                        on_selection_request(
+                            &conn,
+                            ev,
+                            a_targets,
+                            a_utf8,
+                            a_string,
+                            a_text,
+                            a_png,
+                            a_uri,
+                            a_timestamp,
+                            &paste,
+                        );
+                    }
+                    // 新的复制发生 → 所有权交给别人（此后不会再有请求
+                    // 指向我们，服务数据保留不清理，避免与剪贴板管理器
+                    // 抢所有权时的应答竞态）
+                    Event::SelectionClear(_) => {}
+                    Event::PropertyNotify(ev) if ev.window == win => {
+                        if let Some(cap) = capture.as_mut() {
+                            if cap.incr
+                                && ev.atom == a_prop
+                                && ev.state == Property::NEW_VALUE
+                            {
+                                read_incr_chunk(&conn, win, a_prop, cap, &mut merge);
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                Ok(None) => break,
+                Err(_) => break,
+            }
+        }
+
+        // ---- owner 轮询采集 ----
+        round += 1;
+        if round >= OWNER_POLL_ROUNDS {
+            round = 0;
+            if let Some(reply) = conn
+                .get_selection_owner(a_clipboard)
+                .ok()
+                .and_then(|c| c.reply().ok())
+            {
+                let owner = reply.owner;
+                if owner != last_owner && owner != win && owner != x11rb::NONE {
+                    // 原版 exclude_apps：来源应用 WM_CLASS 子串命中则不采集
+                    let excluded = {
+                        let cfg = crate::config::Config::load();
+                        let list: Vec<String> = cfg
+                            .clipboard_exclude_apps
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_lowercase)
+                            .collect();
+                        if list.is_empty() {
+                            false
+                        } else {
+                            query_wm_class(&conn, owner, a_wm_class)
+                                .map(|cls| cls.to_lowercase())
+                                .map(|cls| list.iter().any(|x| cls.contains(x.as_str())))
+                                .unwrap_or(false)
+                        }
+                    };
+                    if excluded {
+                        last_owner = owner; // 视为已处理，不再问 TARGETS
+                    } else {
+                        last_owner = owner;
+                        // 先问 TARGETS，再按目标抓内容
+                        let _ = conn.convert_selection(
+                            win,
+                            a_clipboard,
+                            a_targets,
+                            a_prop,
+                            x11rb::CURRENT_TIME,
+                        );
+                        let _ = conn.flush();
+                    }
+                }
+            }
+        }
+
+        // ---- 粘回延时触发 ----
+        if let Some(p) = paste.as_ref() {
+            if p.since.elapsed() >= Duration::from_millis(250) {
+                // 原格式已接管所有权，向焦点窗口发 Ctrl+V
+                let ok = std::process::Command::new("xdotool")
+                    .args(["key", "--clearmodifiers", "ctrl+v"])
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                if !ok {
+                    // 失败不打断：所有权保留，用户可手动 Ctrl+V
+                }
+                paste = None;
+            }
+        }
+
+        // ---- 面板粘回命令文件 ----
+        if paste.is_none() {
+            if let Some((id, kind)) = read_paste_cmd() {
+                if let Some(data) = super::read_blob(&id) {
+                    // 接管 CLIPBOARD 所有权，后续 SelectionRequest 由我们应答
+                    let _ = conn.set_selection_owner(win, a_clipboard, x11rb::CURRENT_TIME);
+                    if conn.flush().is_ok() {
+                        last_owner = win;
+                        paste = Some(Paste {
+                            data,
+                            kind,
+                            since: Instant::now(),
+                        });
+                    }
+                }
+            }
+        }
+
+        std::thread::sleep(Duration::from_millis(POLL_MS));
+    }
+    // 释放热键 grab 由连接关闭自动完成
+}
+
+/// 查 keysym 对应的 keycode（'v' = 0x0076）
+fn find_keycode(conn: &RustConnection, _root: u32, ch: char) -> Option<u8> {
+    let setup = conn.setup();
+    let min = setup.min_keycode;
+    let count = setup.max_keycode - setup.min_keycode + 1;
+    let reply = conn
+        .get_keyboard_mapping(min, count)
+        .ok()?
+        .reply()
+        .ok()?;
+    let target = ch as u32;
+    for (i, &ks) in reply.keysyms.iter().enumerate() {
+        if ks == target {
+            return Some(min + (i as u8 / reply.keysyms_per_keycode));
+        }
+    }
+    None
+}
+
+/// TARGETS 应答后的目标择优：文本优先 UTF8_STRING，其次 image/png
+fn pick_target(
+    atoms: &[u32],
+    a_utf8: u32,
+    a_string: u32,
+    a_text: u32,
+    a_png: u32,
+    a_uri: u32,
+) -> Option<(u32, ClipKind)> {
+    if atoms.contains(&a_utf8) {
+        return Some((a_utf8, ClipKind::Text));
+    }
+    if atoms.contains(&a_string) || atoms.contains(&a_text) {
+        return Some((a_string, ClipKind::Text));
+    }
+    if atoms.contains(&a_png) {
+        return Some((a_png, ClipKind::Image));
+    }
+    if atoms.contains(&a_uri) {
+        return Some((a_uri, ClipKind::File)); // File/Link 在读完后按内容细分
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn on_selection_notify(
+    conn: &RustConnection,
+    win: u32,
+    ev: xproto::SelectionNotifyEvent,
+    a_utf8: u32,
+    a_string: u32,
+    a_text: u32,
+    a_png: u32,
+    a_uri: u32,
+    a_incr: u32,
+    a_prop: u32,
+    capture: &mut Option<Capture>,
+    merge: &mut Option<(u64, Instant)>,
+) {
+    // 阶段 1：TARGETS 列表到达 → 择优并请求内容
+    if capture.is_none() {
+        if ev.property == x11rb::NONE {
+            return; // 转换失败（owner 不支持）
+        }
+        if let Some(reply) = conn
+            .get_property(false, win, ev.property, 0u32 /*AnyPropertyType*/, 0, 16_384)
+            .ok()
+            .and_then(|c| c.reply().ok())
+        {
+            // ANY = 0 (AnyPropertyType)；x11rb 用 GetPropertyReply
+            let atoms: Vec<u32> = reply
+                .value32()
+                .map(|it| it.collect())
+                .unwrap_or_default();
+            if let Some((target, kind)) = pick_target(&atoms, a_utf8, a_string, a_text, a_png, a_uri) {
+                *capture = Some(Capture {
+                    kind,
+                    incr: false,
+                    buf: Vec::new(),
+                });
+                let _ = conn.convert_selection(win, ev.selection, target, a_prop, x11rb::CURRENT_TIME);
+                let _ = conn.flush();
+            }
+        }
+        return;
+    }
+
+    // 阶段 2：内容到达（一次取完或 INCR 起点）
+    let Some(cap) = capture.as_mut() else { return };
+    let Some(reply) = conn
+        .get_property(false, win, a_prop, 0u32 /*AnyPropertyType*/, 0, u32::MAX / 4)
+        .ok()
+        .and_then(|c| c.reply().ok())
+    else {
+        *capture = None;
+        return;
+    };
+    if reply.type_ == a_incr {
+        // INCR 起点：值为总字节数（4 字节）；删属性后由 PropertyNotify 分段送来
+        let _ = conn.delete_property(win, a_prop);
+        cap.incr = true;
+        cap.buf.clear();
+        let _ = conn.flush();
+        return;
+    }
+    // 非增量：一次性读全（bytes_after=0 时 value 即全部）
+    let _ = conn.delete_property(win, a_prop);
+    let data = reply.value;
+    let kind = cap.kind;
+    *capture = None;
+    store_captured(kind, &data, merge);
+}
+
+/// INCR 分段：删读模式取一块；空块 = 传输结束
+fn read_incr_chunk(
+    conn: &RustConnection,
+    win: u32,
+    a_prop: u32,
+    cap: &mut Capture,
+    merge: &mut Option<(u64, Instant)>,
+) {
+    if let Some(reply) = conn
+        .get_property(true, win, a_prop, 0u32 /*AnyPropertyType*/, 0, u32::MAX / 4)
+        .ok()
+        .and_then(|c| c.reply().ok())
+    {
+        if reply.value.is_empty() {
+            let kind = cap.kind;
+            let data = std::mem::take(&mut cap.buf);
+            store_captured(kind, &data, merge);
+        } else {
+            cap.buf.extend_from_slice(&reply.value);
+        }
+    }
+}
+
+/// 入库（磁盘为准：面板的固定/删除操作不会被缓存覆盖）。
+/// merge_ms 合并窗口与 privacy_mode 在此层判定（原版行为）。
+fn store_captured(kind: ClipKind, data: &[u8], merge: &mut Option<(u64, Instant)>) {
+    if data.is_empty() {
+        return;
+    }
+    // 原版 privacy_mode：不记录任何历史
+    let cfg = crate::config::Config::load();
+    if cfg.clipboard_privacy {
+        return;
+    }
+    // 原版 merge_ms：同内容 80ms 内重复复制 → duplicate，不刷新排序
+    let hash = super::fnv1a(data);
+    if let Some((h, t)) = merge.as_ref() {
+        if *h == hash && t.elapsed() <= std::time::Duration::from_millis(super::MERGE_MS) {
+            return;
+        }
+    }
+    *merge = Some((hash, Instant::now()));
+    let kind = if kind == ClipKind::File {
+        // uri-list 按内容细分：单条 http(s)/www → 链接，否则文件
+        super::classify_uri_list(data)
+    } else {
+        kind
+    };
+    let mut entries = super::load_entries();
+    let _ = super::save_entry(kind, data, &mut entries);
+}
+
+/// 查 owner 窗口的 WM_CLASS（instance\0class\0）→ 返回 class 段；
+/// 用于原版 exclude_apps 按来源应用排除
+fn query_wm_class(conn: &RustConnection, owner: u32, a_wm_class: u32) -> Option<String> {
+    let reply = conn
+        .get_property(false, owner, a_wm_class, 0u32, 0, 256)
+        .ok()?
+        .reply()
+        .ok()?;
+    let parts: Vec<&str> = reply
+        .value
+        .split(|b| *b == 0)
+        .filter_map(|b| std::str::from_utf8(b).ok())
+        .filter(|s| !s.is_empty())
+        .collect();
+    parts.last().map(|s| (*s).to_string())
+}
+
+/// 应答 SelectionRequest（我们作为 selection owner 提供原格式数据）
+#[allow(clippy::too_many_arguments)]
+fn on_selection_request(
+    conn: &RustConnection,
+    ev: xproto::SelectionRequestEvent,
+    a_targets: u32,
+    a_utf8: u32,
+    a_string: u32,
+    a_text: u32,
+    a_png: u32,
+    a_uri: u32,
+    a_timestamp: u32,
+    paste: &Option<Paste>,
+) {
+    let Some(p) = paste else { return };
+    // TARGETS/TIMESTAMP 以 32 位（ATOM/时间戳序列）应答，内容数据 8 位
+    let (fmt, type_, data): (u8, u32, Vec<u8>) = if ev.target == a_targets {
+        let targets: Vec<u32> = match p.kind {
+            ClipKind::Text => vec![a_targets, a_utf8, a_string, a_text],
+            ClipKind::Image => vec![a_targets, a_png],
+            ClipKind::File | ClipKind::Link => vec![a_targets, a_uri, a_utf8],
+        };
+        let mut bytes = Vec::with_capacity(targets.len() * 4);
+        for t in targets {
+            bytes.extend_from_slice(&t.to_ne_bytes());
+        }
+        (32, a_targets, bytes)
+    } else if ev.target == a_timestamp {
+        (32, a_timestamp, super::unix_now().to_ne_bytes().to_vec())
+    } else if p.kind == ClipKind::Text
+        && (ev.target == a_utf8 || ev.target == a_string || ev.target == a_text)
+    {
+        (8, ev.target, p.data.clone())
+    } else if p.kind == ClipKind::Image && ev.target == a_png {
+        (8, a_png, p.data.clone())
+    } else if matches!(p.kind, ClipKind::File | ClipKind::Link)
+        && (ev.target == a_uri || ev.target == a_utf8)
+    {
+        // 文件/链接原格式粘回：uri-list 应用认 a_uri，文本编辑器认 UTF8_STRING
+        (8, ev.target, p.data.clone())
+    } else {
+        // 不支持的目标：property = NONE 应答（通知转换失败）
+        let reply = SelectionNotifyEvent {
+            response_type: SELECTION_NOTIFY_EVENT,
+            sequence: 0,
+            time: ev.time,
+            requestor: ev.requestor,
+            selection: ev.selection,
+            target: ev.target,
+            property: x11rb::NONE,
+        };
+        let _ = conn.send_event(false, ev.requestor, EventMask::NO_EVENT, reply);
+        let _ = conn.flush();
+        return;
+    };
+
+    let _ = conn.change_property(
+        PropMode::REPLACE,
+        ev.requestor,
+        ev.property,
+        type_,
+        fmt,
+        if fmt == 32 { (data.len() / 4) as u32 } else { data.len() as u32 },
+        &data,
+    );
+    let reply = SelectionNotifyEvent {
+        response_type: SELECTION_NOTIFY_EVENT,
+        sequence: 0,
+        time: ev.time,
+        requestor: ev.requestor,
+        selection: ev.selection,
+        target: ev.target,
+        property: ev.property,
+    };
+    let _ = conn.send_event(false, ev.requestor, EventMask::NO_EVENT, reply);
+    let _ = conn.flush();
+}
+
+
+/// 读面板粘回命令文件（{"id":..,"kind":..}），读完即删
+fn read_paste_cmd() -> Option<(String, ClipKind)> {
+    let path: PathBuf = paste_cmd_path();
+    let text = std::fs::read_to_string(&path).ok()?;
+    let _ = std::fs::remove_file(&path);
+    let id = text
+        .split("\"id\":\"")
+        .nth(1)?
+        .split('"')
+        .next()?
+        .to_string();
+    let kind = if text.contains("\"Image\"") {
+        ClipKind::Image
+    } else {
+        ClipKind::Text
+    };
+    Some((id, kind))
+}
+
