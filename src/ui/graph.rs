@@ -1,0 +1,388 @@
+//! Win10 风格时序图（对齐真实 Win10 浅色主题截图）：
+//! - 主图：白底 + 极浅灰网格 + 彩色实线 + 同色系浅色面积；
+//!   无左侧 Y 轴刻度（真实 Win10 仅在图外标注量程）；
+//!   底部时间轴为左"30 秒"右"0"；
+//! - 侧栏缩略图：白底 + 序列色边框 + 浅填充（1903+ 真机实测样式）；
+//! - 内核时间：较深灰蓝面积叠加在用户时间浅蓝面积之上。
+//!
+//! 设计约束：曲线数据必须直接借用 App 持有的 `RingBuffer`（借用以 &App
+//! 为根，活得过渲染期）；不能引用 view 过程中的临时 Vec。
+
+use iced::widget::canvas::{self, Cache, Geometry, LineDash, Path, Stroke, Text as CanvasText};
+use iced::{mouse, Color, Font, Point, Rectangle, Renderer, Size, Theme};
+
+use super::theme;
+use crate::core::ring::RingBuffer;
+
+/// 应用统一字体（CESI 黑体，覆盖简体中文；体积 2.8MB，远小于 Noto CJK 的 19MB）
+pub const UI_FONT: Font = Font::with_name("CESI_HT_GB2312");
+
+/// 采样值类型抽象（f32/f64 通用）
+pub trait Sample: Copy {
+    fn to_f32(self) -> f32;
+}
+
+impl Sample for f32 {
+    fn to_f32(self) -> f32 {
+        self
+    }
+}
+
+impl Sample for f64 {
+    fn to_f32(self) -> f32 {
+        self as f32
+    }
+}
+
+/// Y 轴量程标签格式（供图外标注使用）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum YLabel {
+    /// 百分比（0–100）
+    Percent,
+    /// 人类可读字节
+    HumanBytes,
+    /// 纯数值 + 单位后缀
+    Plain,
+}
+
+/// 一条曲线的数据引用（直接借用 App 的环形缓冲）
+pub struct PlotSeries<'a, T = f32> {
+    pub values: &'a RingBuffer<T>,
+    /// 线色
+    pub color: Color,
+    /// 面积填充色（thumbnail 模式下忽略，按线色推导）
+    pub fill: Color,
+    /// 堆叠基准序列（画在它上方），None 表示从 0 起
+    pub base: Option<&'a RingBuffer<T>>,
+    /// 是否填充面积（false = 只画线）
+    pub area: bool,
+    /// 顶边虚线描边（Win10 网络发送曲线）
+    pub dashed: bool,
+}
+
+impl<'a, T> PlotSeries<'a, T> {
+    /// 线 + 同色面积（面积为主色的浅色变体）
+    pub fn new(values: &'a RingBuffer<T>, color: Color, fill: Color) -> Self {
+        Self {
+            values,
+            color,
+            fill,
+            base: None,
+            area: true,
+            dashed: false,
+        }
+    }
+}
+
+/// 时序曲线组件
+pub struct PlotGraph<'a, T = f32> {
+    pub series: Vec<PlotSeries<'a, T>>,
+    pub y_max: f32,
+    pub y_label: YLabel,
+    pub unit: String,
+    pub cache: &'a Cache,
+    /// 侧栏缩略图：深色底、无网格、无标签、满幅
+    pub thumbnail: bool,
+    /// 右上角标注（如每核温度「61℃」）；空串不绘制。
+    /// 与曲线同层画进 canvas，绕开 tiny_skia 跨 widget 层级分组渲染。
+    pub corner_label: String,
+    /// 底部时间轴（左"30 秒"右"0"）
+    pub x_labels: bool,
+}
+
+impl<T> PlotGraph<'_, T> {
+    pub fn x_labels(mut self, on: bool) -> Self {
+        self.x_labels = on;
+        self
+    }
+}
+
+impl<Message, T: Sample> canvas::Program<Message> for PlotGraph<'_, T> {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let geometry = self.cache.draw(renderer, bounds.size(), |frame| {
+            draw_frame(frame, self);
+        });
+        vec![geometry]
+    }
+}
+
+/// 将点列以 Catmull-Rom 样条转为三次贝塞尔段写入路径构建器。
+/// 真机 Win10 曲线为平滑曲线而非折线；forward=false 时反向遍历。
+/// `cont=true` 时首点用 line_to 接续已有子路径（面积带的下沿），
+/// 否则用 move_to 开新子路径；`y_clamp` 夹紧控制点 Y，防止样条
+/// 过冲冲出绘图区（真机曲线贴齐 100% 线不超出）。
+fn push_curve(
+    b: &mut canvas::path::Builder,
+    pts: &[Point],
+    forward: bool,
+    cont: bool,
+    y_clamp: Option<(f32, f32)>,
+) {
+    if pts.is_empty() {
+        return;
+    }
+    let clamp_y = |y: f32| match y_clamp {
+        Some((lo, hi)) => y.clamp(lo, hi),
+        None => y,
+    };
+    let at = |i: usize| -> Point {
+        if forward {
+            pts[i]
+        } else {
+            pts[pts.len() - 1 - i]
+        }
+    };
+    let n = pts.len();
+    let first = at(0);
+    if cont {
+        b.line_to(first);
+    } else {
+        b.move_to(first);
+    }
+    if n == 1 {
+        return;
+    }
+    if n == 2 {
+        b.line_to(at(1));
+        return;
+    }
+    for i in 0..n - 1 {
+        let p0 = at(i.saturating_sub(1));
+        let p1 = at(i);
+        let p2 = at(i + 1);
+        let p3 = at((i + 2).min(n - 1));
+        // Catmull-Rom → Bezier 控制点（标准 1/6 张力）
+        let c1 = Point::new(
+            p1.x + (p2.x - p0.x) / 6.0,
+            clamp_y(p1.y + (p2.y - p0.y) / 6.0),
+        );
+        let c2 = Point::new(
+            p2.x - (p3.x - p1.x) / 6.0,
+            clamp_y(p2.y - (p3.y - p1.y) / 6.0),
+        );
+        b.bezier_curve_to(c1, c2, p2);
+    }
+}
+
+fn draw_frame<T: Sample>(frame: &mut canvas::Frame, g: &PlotGraph<'_, T>) {
+    let w = frame.width();
+    let h = frame.height();
+
+    if g.thumbnail {
+        // 白底动态缩略图（真机 Win10 1903+ 侧栏：白底 + 序列色边框 +
+        // 同色浅填充，随采样实时刷新）
+        frame.fill_rectangle(Point::ORIGIN, Size::new(w, h), theme::PLOT_BG);
+        draw_series_only(frame, g, 0.0, 0.0, w, h, false);
+        if let Some(c) = g.series.first().map(|s| s.color) {
+            frame.stroke(
+                &Path::rectangle(
+                    Point::new(0.5, 0.5),
+                    Size::new((w - 1.0).max(1.0), (h - 1.0).max(1.0)),
+                ),
+                Stroke::default().with_color(c).with_width(1.0),
+            );
+        }
+        return;
+    }
+
+    // 白底主图
+    frame.fill_rectangle(Point::ORIGIN, Size::new(w, h), theme::PLOT_BG);
+
+    let left = 4.0;
+    let top = 4.0;
+    let right = 4.0;
+    let bottom = if g.x_labels { 16.0 } else { 4.0 };
+    let plot_w = (w - left - right).max(10.0);
+    let plot_h = (h - top - bottom).max(10.0);
+    let plot_x0 = left;
+    let plot_y1 = top + plot_h;
+
+    // 横向网格（每 10% 量程，真实 Win10 为细密浅网格）
+    for i in 1..10 {
+        let y = plot_y1 - plot_h * i as f32 / 10.0;
+        frame.stroke(
+            &Path::line(Point::new(plot_x0, y), Point::new(plot_x0 + plot_w, y)),
+            Stroke::default()
+                .with_color(theme::PLOT_GRID_V)
+                .with_width(1.0),
+        );
+    }
+
+    // 纵向网格（30 秒窗口，每 5 秒一条）
+    for i in 1..6 {
+        let x = plot_x0 + plot_w * i as f32 / 6.0;
+        frame.stroke(
+            &Path::line(Point::new(x, top), Point::new(x, plot_y1)),
+            Stroke::default()
+                .with_color(theme::PLOT_GRID_H)
+                .with_width(1.0),
+        );
+    }
+
+    // 绘图区外框（极浅灰）
+    frame.stroke(
+        &Path::rectangle(Point::new(plot_x0, top), Size::new(plot_w, plot_h)),
+        Stroke::default()
+            .with_color(theme::PLOT_BORDER)
+            .with_width(1.0),
+    );
+
+    // 时间轴：左"30 秒"右"0"（真实 Win10 为 30 秒窗口，采样 1s × 30 点）
+    if g.x_labels {
+        frame.fill_text(CanvasText {
+            content: "30 秒".to_string(),
+            position: Point::new(plot_x0 + 2.0, plot_y1 + 3.0),
+            color: theme::PLOT_TEXT,
+            size: 9.0.into(),
+            font: UI_FONT,
+            align_x: iced::alignment::Horizontal::Left.into(),
+            ..Default::default()
+        });
+        frame.fill_text(CanvasText {
+            content: "0".to_string(),
+            position: Point::new(plot_x0 + plot_w - 2.0, plot_y1 + 3.0),
+            color: theme::PLOT_TEXT,
+            size: 9.0.into(),
+            font: UI_FONT,
+            align_x: iced::alignment::Horizontal::Right.into(),
+            ..Default::default()
+        });
+    }
+
+    draw_series_only(frame, g, plot_x0, top, plot_w, plot_h, false);
+
+    // 右上角标注（每核温度）：与曲线同层绘制，最后画保证盖在曲线上
+    if !g.corner_label.is_empty() {
+        frame.fill_text(CanvasText {
+            content: g.corner_label.clone(),
+            position: Point::new(plot_x0 + plot_w - 3.0, top + 2.0),
+            color: theme::TEXT_DIM,
+            size: 11.0.into(),
+            font: UI_FONT,
+            align_x: iced::alignment::Horizontal::Right.into(),
+            align_y: iced::alignment::Vertical::Top,
+            ..Default::default()
+        });
+    }
+}
+
+/// 在给定区域内绘制序列（面积带 + 可选虚线顶边）。
+/// thumbnail 模式下填充色按线色半透明推导（深底上的浅色面积会过亮）。
+fn draw_series_only<T: Sample>(
+    frame: &mut canvas::Frame,
+    g: &PlotGraph<'_, T>,
+    x0: f32,
+    y0: f32,
+    plot_w: f32,
+    plot_h: f32,
+    thumbnail: bool,
+) {
+    let plot_y1 = y0 + plot_h;
+    // 真机 Win10 主图为 30 秒窗口（1s 采样 × 30 点）：非缩略图只画
+    // 最近 30 个点，右端为最新值
+    const MAIN_WINDOW: usize = 30;
+    let n_max = g.series.iter().map(|s| s.values.len()).max().unwrap_or(0);
+    // 主图实际绘图点数：最近 30 个（不足 30 全画）
+    let n = if thumbnail {
+        n_max
+    } else {
+        n_max.saturating_sub(n_max.saturating_sub(MAIN_WINDOW))
+    };
+    if n < 2 {
+        if !thumbnail {
+            frame.fill_text(CanvasText {
+                content: "采集中…".to_string(),
+                position: Point::new(x0 + plot_w / 2.0, y0 + plot_h / 2.0),
+                color: theme::PLOT_TEXT,
+                size: 12.0.into(),
+                font: UI_FONT,
+                align_x: iced::alignment::Horizontal::Center.into(),
+                align_y: iced::alignment::Vertical::Center,
+                ..Default::default()
+            });
+        }
+        return;
+    }
+
+    let step = plot_w / (n - 1) as f32;
+    for s in &g.series {
+        if s.values.len() < 2 {
+            continue;
+        }
+        // 在绘制闭包内取快照（避免借用冲突，点数开销可忽略）
+        let skip = if thumbnail {
+            0
+        } else {
+            s.values.len().saturating_sub(MAIN_WINDOW)
+        };
+        let vals: Vec<f32> = s.values.iter().skip(skip).map(|v| v.to_f32()).collect();
+        let base: Vec<f32> = s
+            .base
+            .map(|b| b.iter().skip(skip).map(|v| v.to_f32()).collect())
+            .unwrap_or_else(|| vec![0.0; vals.len()]);
+        let m = vals.len().min(base.len()).max(2);
+
+        let y_top = |i: usize| -> f32 {
+            let v = vals[i].clamp(0.0, g.y_max * 1.001);
+            let b = base[i].clamp(0.0, g.y_max * 1.001);
+            plot_y1 - (v + b) / g.y_max * plot_h
+        };
+        let y_base = |i: usize| -> f32 {
+            let b = base[i].clamp(0.0, g.y_max * 1.001);
+            plot_y1 - b / g.y_max * plot_h
+        };
+
+        // 堆叠带状多边形：上沿沿 base+v 曲线，下沿沿 base 曲线。
+        // 上沿与下沿必须共用同一个子路径（下沿用 cont 接续），否则
+        // close() 各自闭合会出现填充空白/错位；控制点夹紧在绘图区内。
+        let y_span = (y0 - 2.0, plot_y1 + 2.0);
+        if s.area {
+            let fill = if thumbnail {
+                Color { a: 0.45, ..s.color }
+            } else {
+                s.fill
+            };
+            let area = Path::new(|b| {
+                let top: Vec<Point> = (0..m)
+                    .map(|i| Point::new(x0 + i as f32 * step, y_top(i)))
+                    .collect();
+                let bot: Vec<Point> = (0..m)
+                    .map(|i| Point::new(x0 + i as f32 * step, y_base(i)))
+                    .collect();
+                push_curve(b, &top, true, false, Some(y_span));
+                push_curve(b, &bot, false, true, Some(y_span));
+                b.close();
+            });
+            frame.fill(&area, fill);
+        }
+
+        // 顶边：虚线（网络发送）或实线，同样平滑
+        let line = Path::new(|b| {
+            let top: Vec<Point> = (0..m)
+                .map(|i| Point::new(x0 + i as f32 * step, y_top(i)))
+                .collect();
+            push_curve(b, &top, true, false, Some(y_span));
+        });
+        let stroke = if s.dashed {
+            Stroke {
+                line_dash: LineDash {
+                    segments: &[4.0, 3.0],
+                    offset: 0,
+                },
+                ..Stroke::default().with_color(s.color).with_width(1.0)
+            }
+        } else {
+            Stroke::default().with_color(s.color).with_width(1.0)
+        };
+        frame.stroke(&line, stroke);
+    }
+}
