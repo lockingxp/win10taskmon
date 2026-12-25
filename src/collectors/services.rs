@@ -6,6 +6,7 @@
 //! 启停操作走 pkexec 提权（与主程序"以管理员身份运行"同款）。
 
 /// 单个服务行（Services 页列表）
+use crate::i18n::t;
 #[derive(Debug, Clone)]
 pub struct ServiceRow {
     pub name: String,
@@ -20,11 +21,11 @@ impl ServiceRow {
     /// Win10 服务页"状态"口径：正在运行 / 已停止
     pub fn status_text(&self) -> &'static str {
         if self.active == "active" && self.sub != "exited" {
-            "正在运行"
+            t("正在运行", "Running")
         } else if self.active == "active" {
-            "已加载"
+            t("已加载", "Loaded")
         } else {
-            "已停止"
+            t("已停止", "Stopped")
         }
     }
 }

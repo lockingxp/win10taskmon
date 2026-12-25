@@ -19,6 +19,8 @@ pub mod history_page;
 pub mod users;
 pub mod theme;
 
+use crate::i18n::t;
+use crate::tformat;
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -36,7 +38,7 @@ pub const COMPACT_WINDOW: iced::Size = iced::Size::new(250.0, 498.0);
 pub const PROC_SUMMARY_WINDOW: iced::Size = iced::Size::new(365.0, 365.0);
 use iced::futures::SinkExt;
 use iced::widget::{button, column, container, mouse_area, row, stack, text};
-use iced::{color, stream, window, Element, Fill, Subscription, Task, Theme};
+use iced::{stream, window, Element, Fill, Subscription, Task, Theme};
 use graph::UI_FONT;
 
 /// 页签（Win10 顺序：进程 | 性能）。本机传感器仅 CPU 温度，已并入
@@ -62,12 +64,12 @@ impl Page {
 
     pub fn title(self) -> &'static str {
         match self {
-            Page::Processes => "进程",
-            Page::Performance => "性能",
-            Page::Sensors => "传感器",
-            Page::Services => "服务",
-            Page::Users => "用户",
-            Page::History => "历史",
+            Page::Processes => t("进程", "Processes"),
+            Page::Performance => t("性能", "Performance"),
+            Page::Sensors => t("传感器", "Sensors"),
+            Page::Services => t("服务", "Services"),
+            Page::Users => t("用户", "Users"),
+            Page::History => t("历史", "History"),
         }
     }
 
@@ -159,6 +161,8 @@ pub enum Message {
     MenuOpened(MenuKind),
     /// 关闭所有下拉菜单（点击菜单外区域）
     MenuClosed,
+    /// 光标在窗口内的实时位置（供右键菜单跟随光标定位）
+    CursorMoved(iced::Point),
     /// 刷新时间选择：None = 暂停，Some(毫秒) = 采样间隔
     RefreshRateSelected(Option<u64>),
     /// 文件 → 退出
@@ -229,8 +233,13 @@ pub struct Histories {
     pub mem_used: RingBuffer<f32>,
     /// Swap 已用量（GB；Swap 独立页曲线）
     pub swap_used: RingBuffer<f32>,
-    /// GPU 0 利用率（%；GPU 页曲线）
+    /// GPU 0 各项指标（Win10 GPU 页多图布局；兆芯 sysdbg 实测可用）
     pub gpu_util: RingBuffer<f32>,
+    pub gpu_freq: RingBuffer<f32>,
+    pub gpu_temp: RingBuffer<f32>,
+    pub gpu_fan: RingBuffer<f32>,
+    pub gpu_vram: RingBuffer<f32>,
+    pub gpu_shared: RingBuffer<f32>,
     /// 每块磁盘的历史（USB 热插时随快照同步增减）
     pub disks: Vec<DiskHist>,
     pub net_rx: RingBuffer<f32>,
@@ -251,6 +260,11 @@ impl Histories {
             mem_used: RingBuffer::with_capacity(window),
             swap_used: RingBuffer::with_capacity(window),
             gpu_util: RingBuffer::with_capacity(window),
+            gpu_freq: RingBuffer::with_capacity(window),
+            gpu_temp: RingBuffer::with_capacity(window),
+            gpu_fan: RingBuffer::with_capacity(window),
+            gpu_vram: RingBuffer::with_capacity(window),
+            gpu_shared: RingBuffer::with_capacity(window),
             disks: Vec::new(),
             net_rx: RingBuffer::with_capacity(window),
             net_tx: RingBuffer::with_capacity(window),
@@ -293,8 +307,8 @@ pub struct Caches {
     pub mem: iced::widget::canvas::Cache,
     /// Swap 独立页大图
     pub swap: iced::widget::canvas::Cache,
-    /// GPU 页大图
-    pub gpu: iced::widget::canvas::Cache,
+    /// GPU 页 6 张图（利用率/频率/温度/风扇/专用显存/共享显存）
+    pub gpu: [iced::widget::canvas::Cache; 6],
     /// 每块磁盘的大图（活动时间 / 传输速率）与缩略图
     pub disk_act: Vec<iced::widget::canvas::Cache>,
     pub disk_bps: Vec<iced::widget::canvas::Cache>,
@@ -309,6 +323,9 @@ pub struct Caches {
     /// 传感器大图与缩略图
     pub sensor: iced::widget::canvas::Cache,
     pub sensor_thumbs: HashMap<String, iced::widget::canvas::Cache>,
+    /// 下拉/右键菜单静态背景缓存（白底、边框、分隔线），
+    /// 避免鼠标移动时每次重绘整帧菜单造成卡顿
+    pub menu_backdrop: iced::widget::canvas::Cache,
 }
 
 /// 应用状态
@@ -332,6 +349,10 @@ pub struct App {
     pub last_notify_ms: HashMap<String, u64>,
     /// 当前打开的下拉菜单
     pub menu_open: Option<MenuKind>,
+    /// 光标在窗口内的实时位置（event::listen_with 持续追踪）
+    pub cursor: iced::Point,
+    /// 当前窗口尺寸（右键菜单越界翻转用）
+    pub win_size: iced::Size,
     /// 主窗口 Id（resize_events 拿到后存入，供切换精简模式 resize）
     win_id: Option<window::Id>,
     /// 服务页列表（进入页签时后台采集，不随采样刷新）
@@ -381,6 +402,8 @@ impl App {
             selected_sensor: None,
             last_notify_ms: HashMap::new(),
             menu_open: None,
+            cursor: iced::Point::ORIGIN,
+            win_size: FULL_WINDOW,
             win_id: None,
             services: Vec::new(),
             selected_service: None,
@@ -399,6 +422,13 @@ impl App {
             Subscription::run(sampler),
             // 窗口 resize 事件：拿主窗口 Id + 精简模式记住拖拽大小
             window::resize_events().map(|(id, size)| Message::WinResized(id, size)),
+            // 光标位置追踪：右键菜单跟随光标定位（iced mouse_area 回调不带坐标）
+            iced::event::listen_with(|event, _status, _id| match event {
+                iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
+                    Some(Message::CursorMoved(position))
+                }
+                _ => None,
+            }),
         ])
     }
 
@@ -413,7 +443,7 @@ impl App {
 
     /// 图形摘要视图窗口尺寸（真机图实测：每资源有各自默认大小）：
     /// CPU 494x346、内存 494x358、Swap 494x386、磁盘 494x406、
-    /// 网络 494x410、GPU 494x489（本机 GPU 仅利用率单图，取 346）
+    /// 网络 494x410、GPU 494x489（真机 17 号参考图实测）
     fn graph_summary_window_size(&self) -> iced::Size {
         use perf::PerfResource as R;
         match self.perf_resource {
@@ -422,7 +452,7 @@ impl App {
             R::Swap => iced::Size::new(494.0, 386.0),
             R::Disk => iced::Size::new(494.0, 406.0),
             R::Network => iced::Size::new(494.0, 410.0),
-            R::Gpu => iced::Size::new(494.0, 346.0),
+            R::Gpu => iced::Size::new(494.0, 489.0),
         }
     }
 
@@ -704,8 +734,13 @@ impl App {
                 }
                 Task::none()
             }
-            Message::WinResized(id, _size) => {
+            Message::WinResized(id, size) => {
                 self.win_id = Some(id);
+                self.win_size = size;
+                Task::none()
+            }
+            Message::CursorMoved(position) => {
+                self.cursor = position;
                 Task::none()
             }
             Message::ExitRequested => iced::exit(),
@@ -776,10 +811,26 @@ impl App {
         self.hist.swap_used.push(
             (snap.memory.swap_total_bytes.saturating_sub(snap.memory.swap_free_bytes)) as f32 / 1e9,
         );
-        // GPU 0 利用率（无 GPU/读不到时平线 0）
+        // GPU 0 多图指标（无 GPU/读不到时平线 0）
+        let gpu = snap.gpus.first();
         self.hist
             .gpu_util
-            .push(snap.gpus.first().and_then(|g| g.utilization).unwrap_or(0.0));
+            .push(gpu.and_then(|g| g.utilization).unwrap_or(0.0));
+        self.hist
+            .gpu_freq
+            .push(gpu.and_then(|g| g.freq_mhz).unwrap_or(0) as f32);
+        self.hist
+            .gpu_temp
+            .push(gpu.and_then(|g| g.temp_c).unwrap_or(0.0));
+        self.hist
+            .gpu_fan
+            .push(gpu.and_then(|g| g.fan_pct).unwrap_or(0.0));
+        self.hist
+            .gpu_vram
+            .push(gpu.and_then(|g| g.mem_used_mb).unwrap_or(0.0) as f32);
+        // 共享 GPU 内存（核显占用系统内存：以系统已用内存作为口径）
+        let shared_mb = snap.memory.used_bytes() as f32 / 1_000_000.0;
+        self.hist.gpu_shared.push(shared_mb);
         // 多盘历史：先同步数量再推入（USB 热插增减）
         self.hist.ensure_disk_buffers(snap.disks.len());
         if self.caches.disk_act.len() != snap.disks.len() {
@@ -828,7 +879,9 @@ impl App {
         self.caches.cpu.clear();
         self.caches.mem.clear();
         self.caches.swap.clear();
-        self.caches.gpu.clear();
+        for c in &self.caches.gpu {
+            c.clear();
+        }
         for c in self.caches.disk_act.iter().chain(self.caches.disk_bps.iter()) {
             c.clear();
         }
@@ -871,9 +924,9 @@ impl App {
             }
             self.last_notify_ms.insert(p.id.clone(), now);
             self.notify(
-                "高温告警",
-                &format!(
-                    "{} {} 高于 {:.0}℃（当前 {:.1}℃）",
+                t("高温告警", "High temperature alert"),
+                &tformat!(
+                    "{} {} 高于 {:.0}℃（当前 {:.1}℃）", "{} {} above {:.0}°C (currently {:.1}°C)",
                     p.chip, p.label, self.config.high_temp_threshold, p.value
                 ),
             );
@@ -925,14 +978,27 @@ impl App {
             Page::Users => users::view(self),
             Page::History => history_page::view(self),
         };
-        // 点击菜单外区域收起下拉菜单（包裹内容区，不影响按钮自身事件）
-        let content = mouse_area(content).on_press(Message::MenuClosed);
         let page = column![self.menu_bar(), self.tab_strip(), content]
             .width(Fill)
             .height(Fill);
 
-        // 下拉菜单叠加在整页之上（stack 叠层，不影响布局高度）；
-        // CpuCtx 的菜单叠加在绘图区内，不渲染顶部下拉
+        // 1px 浅灰窗口内框：让白色内容与窗口外框、侧栏分隔形成清晰层次
+        let page: Element<'_, Message> = container(page)
+            .width(Fill)
+            .height(Fill)
+            .style(|_| container::Style {
+                background: Some(iced::Background::Color(theme::WINDOW_BG)),
+                border: iced::Border {
+                    color: theme::BORDER,
+                    width: 1.0,
+                    radius: 0.0.into(),
+                },
+                ..Default::default()
+            })
+            .into();
+
+        // 顶部下拉菜单叠加在整页之上（stack 叠层，不影响布局高度）；
+        // 右键上下文菜单统一在顶层按光标定位，跟随鼠标位置并做越界翻转。
         let dropdown: Option<iced::Element<'_, Message>> = match self.menu_open {
             Some(MenuKind::File) => Some(self.file_menu()),
             Some(MenuKind::Refresh) => Some(self.refresh_menu()),
@@ -940,10 +1006,14 @@ impl App {
             Some(MenuKind::StartupPage) => Some(self.startup_page_menu()),
             _ => None,
         };
-        match dropdown {
-            Some(dropdown) => stack![
+        let ctx_menu = perf::floating_ctx_menu(self);
+        match (dropdown, ctx_menu) {
+            (Some(dropdown), _) => stack![
                 page,
-                // 定位到菜单栏正下方（栏高约 24px）
+                // 全窗蒙层：点菜单外任何位置（含按钮/曲线）都立即收起；
+                // 菜单本体位于更上层，点菜单项不会被蒙层截获
+                dismiss_layer(),
+                // 定位到菜单栏正下方（栏高约 26px）
                 container(dropdown)
                     .padding(iced::Padding {
                         top: 26.0,
@@ -956,7 +1026,36 @@ impl App {
                     .align_y(iced::alignment::Vertical::Top),
             ]
             .into(),
-            None => page.into(),
+            (None, Some((ctx, menu_h))) => {
+                // 菜单跟随光标：默认右下展开，触碰右/下边界则向左/上翻转
+                let menu_w = 180.0;
+                let x = if self.cursor.x + menu_w > self.win_size.width {
+                    (self.cursor.x - menu_w).max(0.0)
+                } else {
+                    self.cursor.x.max(0.0)
+                };
+                let y = if self.cursor.y + menu_h > self.win_size.height {
+                    (self.cursor.y - menu_h).max(0.0)
+                } else {
+                    self.cursor.y.max(0.0)
+                };
+                stack![
+                    page,
+                    dismiss_layer(),
+                    container(ctx)
+                        .padding(iced::Padding {
+                            top: y,
+                            left: x,
+                            ..Default::default()
+                        })
+                        .width(Fill)
+                        .height(Fill)
+                        .align_x(iced::alignment::Horizontal::Left)
+                        .align_y(iced::alignment::Vertical::Top),
+                ]
+                .into()
+            }
+            (None, None) => page,
         }
     }
 
@@ -964,15 +1063,20 @@ impl App {
     /// 其“窗口置顶”在 iced 0.14 无运行时 API，暂不提供）
     fn menu_bar(&self) -> Element<'_, Message> {
         let bar = row![
-            self.menu_button("文件(F)", MenuKind::File),
-            self.menu_button("选项(O)", MenuKind::Options),
-            self.menu_button("查看(V)", MenuKind::Refresh),
+            self.menu_button(t("文件(F)", "File(F)"), MenuKind::File),
+            self.menu_button(t("选项(O)", "Options(O)"), MenuKind::Options),
+            self.menu_button(t("查看(V)", "View(V)"), MenuKind::Refresh),
         ];
 
         container(bar)
-            .padding([0, 4])
+            .padding([2, 4])
             .style(|_| container::Style {
-                background: Some(iced::Background::Color(theme::PAGE_BG)),
+                background: Some(iced::Background::Color(theme::WINDOW_BG)),
+                border: iced::Border {
+                    color: theme::STRIP_BG,
+                    width: 1.0,
+                    radius: 0.0.into(),
+                },
                 ..Default::default()
             })
             .width(Fill)
@@ -982,17 +1086,18 @@ impl App {
     fn menu_button(&self, label: &str, kind: MenuKind) -> Element<'_, Message> {
         let open = self.menu_open == Some(kind);
         button(text(label.to_string()).size(12).font(UI_FONT))
-            .padding([3, 10])
+            .padding([2, 8])
             .on_press(Message::MenuOpened(kind))
             .style(move |_theme, status| {
                 let bg = match (open, status) {
-                    (true, _) => Some(color!(0xdcdcdc)),
-                    (false, button::Status::Hovered) => Some(color!(0xe6e6e6)),
+                    (true, _) => Some(theme::SELECT_BG),
+                    (false, button::Status::Hovered) => Some(theme::ROW_HOVER),
                     _ => None,
                 };
                 button::Style {
                     background: bg.map(iced::Background::Color),
                     text_color: theme::TEXT,
+                    border: iced::Border::default(),
                     ..Default::default()
                 }
             })
@@ -1003,9 +1108,10 @@ impl App {
     /// 多开一个实例，已按需求移除）
     fn file_menu(&self) -> iced::Element<'_, Message> {
         menu_panel(
+            &self.caches.menu_backdrop,
             vec![
-                menu_item("以管理员身份运行", Message::RunAsAdmin),
-                menu_item("退出", Message::ExitRequested),
+                menu_item(t("以管理员身份运行", "Run as administrator"), Message::RunAsAdmin),
+                menu_item(t("退出", "Exit"), Message::ExitRequested),
             ],
             vec![MENU_ITEM_H, MENU_ITEM_H],
         )
@@ -1022,11 +1128,12 @@ impl App {
             menu_item_checked(label, Message::RefreshRateSelected(ms), checked)
         };
         menu_panel(
+            &self.caches.menu_backdrop,
             vec![
-                item("高 (0.25 秒)", Some(250)),
-                item("正常 (1 秒)", Some(1000)),
-                item("低 (4 秒)", Some(4000)),
-                item("暂停", None),
+                item(t("高 (0.25 秒)", "High (0.25 sec)"), Some(250)),
+                item(t("正常 (1 秒)", "Normal (1 sec)"), Some(1000)),
+                item(t("低 (4 秒)", "Low (4 sec)"), Some(4000)),
+                item(t("暂停", "Pause"), None),
             ],
             vec![MENU_ITEM_H; 4],
         )
@@ -1034,33 +1141,35 @@ impl App {
 
     /// 选项菜单：精简模式视图 + 任务栏信息窗（真实 Win10 项 + 扩展项）
     fn options_menu(&self) -> iced::Element<'_, Message> {
-        menu_panel(vec![
+        menu_panel(
+            &self.caches.menu_backdrop,
+            vec![
             menu_item_checked(
-                "精简模式视图",
+                t("精简模式视图", "Summary view"),
                 Message::CompactToggled(!self.config.compact),
                 self.config.compact,
             ),
             menu_item_checked(
-                "任务栏信息窗",
+                t("任务栏信息窗", "Taskbar info panel"),
                 Message::TaskbarPanelToggled(!self.config.taskbar_panel),
                 self.config.taskbar_panel,
             ),
             menu_item_checked(
-                "剪贴板历史",
+                t("剪贴板历史", "Clipboard history"),
                 Message::ClipboardToggled(!self.config.clipboard_history),
                 self.config.clipboard_history,
             ),
             menu_item_checked(
-                "系统托盘图标",
+                t("系统托盘图标", "System tray icon"),
                 Message::TrayIconToggled(!self.config.tray_icon),
                 self.config.tray_icon,
             ),
             menu_item_checked(
-                "显示进程树",
+                t("显示进程树", "Show process tree"),
                 Message::TreeToggled(!self.config.proc_tree),
                 self.config.proc_tree,
             ),
-            menu_item("打开时默认页面", Message::MenuOpened(MenuKind::StartupPage)),
+            menu_item(t("打开时默认页面", "Default page on startup"), Message::MenuOpened(MenuKind::StartupPage)),
         ],
         vec![MENU_ITEM_H; 6],
     )
@@ -1070,6 +1179,7 @@ impl App {
     fn startup_page_menu(&self) -> iced::Element<'_, Message> {
         let current = Page::from_key(&self.config.startup_page).unwrap_or(Page::Processes);
         menu_panel(
+            &self.caches.menu_backdrop,
             Page::ALL
                 .iter()
                 .map(|p| {
@@ -1084,7 +1194,8 @@ impl App {
         )
     }
 
-    /// Win10 风格页签条：浅灰底、选中项白底深字、未选中灰字
+    /// Win10 风格页签条：白底、每个页签 1px #d9d9d9 灰框，
+    /// 选中页签浅灰底 #f0f0f0 并向下与内容区融合（真机 1903+ 原图采样）
     fn tab_strip(&self) -> Element<'_, Message> {
         let tabs = Page::ALL
             .iter()
@@ -1092,9 +1203,9 @@ impl App {
             .fold(row![].spacing(0), |r, t| r.push(t));
 
         container(tabs)
-            .padding([0, 4])
+            .padding(iced::Padding { top: 3.0, right: 4.0, bottom: 0.0, left: 4.0 })
             .style(|_| container::Style {
-                background: Some(iced::Background::Color(theme::STRIP_BG)),
+                background: Some(iced::Background::Color(theme::WINDOW_BG)),
                 border: iced::Border {
                     color: theme::BORDER,
                     width: 1.0,
@@ -1109,19 +1220,24 @@ impl App {
     fn page_tab(&self, page: Page) -> Element<'_, Message> {
         let selected = self.page == page;
         button(text(page.title()).size(13).font(UI_FONT))
-            .padding([7, 18])
+            .padding([4, 14])
             .on_press(Message::PageSelected(page))
             .style(move |_theme, status| {
-                // Win10 页签：选中白底深字（与内容区融合），未选中灰字
-                let (bg, fg) = match (selected, status) {
-                    (true, _) => (Some(theme::PAGE_BG), theme::TEXT),
-                    (false, button::Status::Hovered) => (Some(color!(0xe6e6e6)), theme::TEXT),
-                    _ => (None, color!(0x5a5a5a)),
+                // 真机：选中浅灰底 + 浅灰框，底边与内容区融合；
+                // 未选中白底 + 浅灰框，悬停极浅蓝
+                let bg = match (selected, status) {
+                    (true, _) => theme::TAB_SELECT_BG,
+                    (false, button::Status::Hovered) => theme::ROW_HOVER,
+                    (false, _) => theme::WINDOW_BG,
                 };
                 button::Style {
-                    background: bg.map(iced::Background::Color),
-                    text_color: fg,
-                    border: iced::Border::default(),
+                    background: Some(iced::Background::Color(bg)),
+                    text_color: theme::TEXT,
+                    border: iced::Border {
+                        color: theme::BORDER,
+                        width: 1.0,
+                        radius: 0.0.into(),
+                    },
                     ..Default::default()
                 }
             })
@@ -1150,12 +1266,14 @@ pub const MENU_GAP: f32 = 1.0;
 /// 边框与曲线穿透）。背景改由 canvas 绘制（与曲线同层、按 push 顺序
 /// 后画即覆盖），文字在 text 层天然最上；悬停高亮若保留 button 的
 /// hover quad 也会被曲线盖住，故同样画进本层。
-pub struct MenuBackdrop {
+pub struct MenuBackdrop<'a> {
     /// 每项高度（与菜单项 button 布局严格一致；分隔线为 1.0）
     pub item_heights: Vec<f32>,
+    /// 静态背景缓存（在 App 中长期持有；鼠标移动时只重绘悬停高亮）
+    pub cache: &'a iced::widget::canvas::Cache,
 }
 
-impl iced::widget::canvas::Program<Message> for MenuBackdrop {
+impl<Message> iced::widget::canvas::Program<Message> for MenuBackdrop<'_> {
     type State = ();
 
     fn draw(
@@ -1168,70 +1286,82 @@ impl iced::widget::canvas::Program<Message> for MenuBackdrop {
     ) -> Vec<iced::widget::canvas::Geometry> {
         use iced::widget::canvas;
 
-        let mut frame = canvas::Frame::new(renderer, bounds.size());
-        let size = bounds.size();
+        // 静态部分（白底、边框、分隔线）走缓存，鼠标移动时不重建
+        let base = self.cache.draw(renderer, bounds.size(), |frame| {
+            let size = bounds.size();
+            frame.fill_rectangle(iced::Point::ORIGIN, size, iced::Color::WHITE);
 
-        // 白底
-        frame.fill_rectangle(iced::Point::ORIGIN, size, iced::Color::WHITE);
+            let mut b = canvas::path::Builder::new();
+            b.rectangle(iced::Point::ORIGIN, size);
+            frame.stroke(
+                &b.build(),
+                canvas::Stroke::default()
+                    .with_color(theme::BORDER)
+                    .with_width(1.0),
+            );
 
-        // 边框
-        let mut b = canvas::path::Builder::new();
-        b.rectangle(iced::Point::ORIGIN, size);
-        frame.stroke(
-            &b.build(),
-            canvas::Stroke::default()
-                .with_color(color!(0xd9d9d9))
-                .with_width(1.0),
-        );
-
-        let mut y = MENU_PAD;
-        for &h in &self.item_heights {
-            let is_divider = h < MENU_ITEM_H;
-            if is_divider {
-                // 分隔线：横贯内容区
-                let mut lb = canvas::path::Builder::new();
-                let ly = y + h / 2.0;
-                lb.move_to(iced::Point::new(MENU_PAD, ly));
-                lb.line_to(iced::Point::new(size.width - MENU_PAD, ly));
-                frame.stroke(
-                    &lb.build(),
-                    canvas::Stroke::default()
-                        .with_color(color!(0xe0e0e0))
-                        .with_width(1.0),
-                );
-            } else if let Some(p) = cursor.position_in(bounds) {
-                // 悬停高亮（Win10 菜单浅蓝）
-                if p.y >= y && p.y < y + h {
-                    frame.fill_rectangle(
-                        iced::Point::new(MENU_PAD, y),
-                        iced::Size::new(size.width - MENU_PAD * 2.0, h),
-                        color!(0xe5f1fb),
+            let mut y = MENU_PAD;
+            for &h in &self.item_heights {
+                if h < MENU_ITEM_H {
+                    let mut lb = canvas::path::Builder::new();
+                    let ly = y + h / 2.0;
+                    lb.move_to(iced::Point::new(MENU_PAD, ly));
+                    lb.line_to(iced::Point::new(size.width - MENU_PAD, ly));
+                    frame.stroke(
+                        &lb.build(),
+                        canvas::Stroke::default()
+                            .with_color(theme::DIVIDER)
+                            .with_width(1.0),
                     );
                 }
+                y += h + MENU_GAP;
             }
-            y += h + MENU_GAP;
-        }
+        });
 
-        vec![frame.into_geometry()]
+        // 悬停高亮单独成层，只在光标所在项变化时重绘一个小矩形
+        let hover = cursor.position_in(bounds).and_then(|p| {
+            let mut y = MENU_PAD;
+            for &h in &self.item_heights {
+                if h >= MENU_ITEM_H && p.y >= y && p.y < y + h {
+                    let mut frame = canvas::Frame::new(renderer, bounds.size());
+                    frame.fill_rectangle(
+                        iced::Point::new(MENU_PAD, y),
+                        iced::Size::new(bounds.width - MENU_PAD * 2.0, h),
+                        theme::ROW_HOVER,
+                    );
+                    return Some(frame.into_geometry());
+                }
+                y += h + MENU_GAP;
+            }
+            None
+        });
+
+        match hover {
+            Some(h) => vec![base, h],
+            None => vec![base],
+        }
     }
+}
+
+/// 菜单蒙层：覆盖菜单之外的整个区域，捕获左键/右键按下并收起菜单。
+/// 位于内容层之上、菜单本体之下，因此点任何按钮/曲线外区域都能优雅收回。
+pub fn dismiss_layer() -> iced::Element<'static, Message> {
+    mouse_area(iced::widget::Space::new().width(Fill).height(Fill))
+        .on_press(Message::MenuClosed)
+        .on_right_press(Message::MenuClosed)
+        .into()
 }
 
 /// 菜单面板：白底 + 浅灰边框（真实 Win10 下拉菜单样式）。
 /// 背景由 [`MenuBackdrop`]（canvas）绘制，正确覆盖底下的曲线图元。
 ///
-/// # 层序（关键）
-///
-/// `with_layer` 会创建独立渲染层（layer 间按顺序整体绘制）。
-/// canvas 必须做 stack 的 **base**（i=0，画在当前层，与底图曲线同层、
-/// 按顺序后画即覆盖）；菜单项 container 做 i=1（with_layer 新层，
-/// 文字在白底之后）。若颠倒，canvas 的 with_layer 层会盖住菜单文字。
-///
 /// `heights` 为每项高度（与 button 布局严格一致），用于白底尺寸与
 /// 悬停高亮定位。`MENU_ITEM_H` 为普通项，分隔线为 1.0。
-fn menu_panel(
+fn menu_panel<'a>(
+    cache: &'a iced::widget::canvas::Cache,
     items: Vec<iced::Element<'static, Message>>,
     heights: Vec<f32>,
-) -> iced::Element<'static, Message> {
+) -> iced::Element<'a, Message> {
     let panel_h: f32 = heights.iter().sum::<f32>()
         + (heights.len().saturating_sub(1)) as f32 * MENU_GAP
         + MENU_PAD * 2.0;
@@ -1239,9 +1369,12 @@ fn menu_panel(
         .into_iter()
         .fold(column![].spacing(MENU_GAP), |c, e| c.push(e));
     stack![
-        iced::widget::canvas(MenuBackdrop { item_heights: heights })
-            .width(200)
-            .height(panel_h),
+        iced::widget::canvas(MenuBackdrop {
+            item_heights: heights,
+            cache,
+        })
+        .width(200)
+        .height(panel_h),
         container(col)
             .padding(MENU_PAD)
             .width(200),
@@ -1367,6 +1500,7 @@ fn stop_taskbar_panel() {
 /// 入口
 pub fn run() -> iced::Result {
     let cjk_font = load_cjk_font();
+    crate::i18n::init(!cjk_font.is_empty());
     let config = Config::load();
     // 上次退出在摘要视图则按摘要默认尺寸启动（真机默认 250x498）
     let (w, h) = if config.compact {
@@ -1378,7 +1512,7 @@ pub fn run() -> iced::Result {
     let mut app = iced::application(App::new, App::update, App::view)
         .subscription(App::subscription)
         .theme(app_theme)
-        .title("任务管理器")
+        .title(t("任务管理器", "Task Manager"))
         .window_size(iced::Size::new(w, h))
         .resizable(true)
         .centered()

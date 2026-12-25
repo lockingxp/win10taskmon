@@ -1,6 +1,8 @@
 //! 服务页（Win10 服务页口径：名称 / 描述 / 状态 / PID 列；
 //! 右键或底部按钮 启动/停止/重启，pkexec 提权）。
 
+use crate::i18n::t;
+use crate::tformat;
 use super::{graph::UI_FONT, theme, App, Message};
 use iced::widget::{button, column, container, row, scrollable, text};
 use iced::{color, Element, Fill};
@@ -36,9 +38,9 @@ fn status_color(row: &ServiceRow) -> iced::Color {
 
 pub fn view(app: &App) -> Element<'_, Message> {
     let header = row![
-        cell("名称".into(), W_NAME, theme::TEXT),
-        cell("描述".into(), W_DESC, theme::TEXT),
-        cell("状态".into(), W_STATUS, theme::TEXT),
+        cell(t("名称", "Name").into(), W_NAME, theme::TEXT),
+        cell(t("描述", "Description").into(), W_DESC, theme::TEXT),
+        cell(t("状态", "Status").into(), W_STATUS, theme::TEXT),
         cell("PID".into(), W_PID, theme::TEXT),
     ]
     .padding([6, 10]);
@@ -47,9 +49,9 @@ pub fn view(app: &App) -> Element<'_, Message> {
     if app.services.is_empty() {
         list = list.push(
             container(text(if crate::collectors::services::systemd_available() {
-                "正在读取服务列表…"
+                t("正在读取服务列表…", "Loading services…")
             } else {
-                "未检测到 systemd（服务页不可用）"
+                t("未检测到 systemd（服务页不可用）", "systemd not detected (Services page unavailable)")
             }))
             .padding(20),
         );
@@ -104,20 +106,20 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 .on_press(Message::ServiceAction(act, u.clone()))
         };
         row![
-            mk("启动", ServiceAction::Start),
+            mk(t("启动", "Start"), ServiceAction::Start),
             iced::widget::Space::new().width(6),
-            mk("停止", ServiceAction::Stop),
+            mk(t("停止", "Stop"), ServiceAction::Stop),
             iced::widget::Space::new().width(6),
-            mk("重启", ServiceAction::Restart),
+            mk(t("重启", "Restart"), ServiceAction::Restart),
         ]
         .into()
     } else {
-        button(text("结束任务".to_string()).size(12).font(UI_FONT))
+        button(text(t("结束任务", "End task").to_string()).size(12).font(UI_FONT))
             .padding([5, 14])
             .into()
     };
-    let footer = text(format!(
-        "服务 {} · 正在运行 {} · 操作需管理员授权（pkexec）",
+    let footer = text(tformat!(
+        "服务 {} · 正在运行 {} · 操作需管理员授权（pkexec）", "Services {} · Running {} · Actions require administrator authorization (pkexec)",
         app.services.len(),
         running
     ))

@@ -4,6 +4,7 @@
 //! - 数值单元格热力图（白→黄→橙→红，占用越高颜色越深）
 //! - 底部右侧"结束任务"标准灰按钮（先 SIGTERM，1.5s 后仍存活则 SIGKILL）
 
+use crate::i18n::t;
 use std::collections::HashMap;
 
 use iced::alignment::Vertical;
@@ -31,9 +32,9 @@ pub enum Group {
 impl Group {
     fn title(self) -> &'static str {
         match self {
-            Group::Apps => "应用",
-            Group::Background => "后台进程",
-            Group::Kernel => "系统进程",
+            Group::Apps => t("应用", "Apps"),
+            Group::Background => t("后台进程", "Background processes"),
+            Group::Kernel => t("系统进程", "System processes"),
         }
     }
 
@@ -102,16 +103,16 @@ fn header_row(app: &App) -> iced::Element<'_, Message> {
     let cells = row![
         name_header(arrow, app.sort_key == ProcSortKey::Name),
         value_header("CPU", ProcSortKey::Cpu, agg.cpu, agg.cpu_frac, app.sort_key == ProcSortKey::Cpu, arrow),
-        value_header("内存", ProcSortKey::Memory, agg.mem, agg.mem_frac, app.sort_key == ProcSortKey::Memory, arrow),
-        value_header("磁盘", ProcSortKey::Disk, agg.disk, agg.disk_frac, app.sort_key == ProcSortKey::Disk, arrow),
-        plain_header("网络"),
+        value_header(t("内存", "Memory"), ProcSortKey::Memory, agg.mem, agg.mem_frac, app.sort_key == ProcSortKey::Memory, arrow),
+        value_header(t("磁盘", "Disk"), ProcSortKey::Disk, agg.disk, agg.disk_frac, app.sort_key == ProcSortKey::Disk, arrow),
+        plain_header(t("网络", "Network")),
     ]
     .spacing(0)
     .width(Fill);
 
     container(cells)
         .style(|_| container::Style {
-            background: Some(iced::Background::Color(theme::STRIP_BG)),
+            background: Some(iced::Background::Color(theme::WINDOW_BG)),
             border: iced::Border {
                 color: theme::BORDER,
                 width: 1.0,
@@ -128,7 +129,7 @@ fn name_header(arrow: &str, active: bool) -> iced::Element<'_, Message> {
     button(
         container(
             row![
-                text("名称").size(12).font(UI_FONT),
+                text(t("名称", "Name")).size(12).font(UI_FONT),
                 text(if active { format!(" {arrow}") } else { String::new() })
                     .size(12)
                     .font(UI_FONT)
@@ -544,9 +545,9 @@ fn footer_bar(app: &App) -> iced::Element<'_, Message> {
     // 真机底部：左下"^ 简略信息(D)"切换按钮，右下"结束任务"
     let toggle = win_button(
         if app.proc_summary {
-            "详细信息(D)"
+            t("详细信息(D)", "Details(D)")
         } else {
-            "^ 简略信息(D)"
+            t("^ 简略信息(D)", "^ Fewer details(D)")
         },
         true,
         Message::ProcSummaryToggled(!app.proc_summary),
@@ -557,7 +558,7 @@ fn footer_bar(app: &App) -> iced::Element<'_, Message> {
             toggle,
             Space::new().width(Fill),
             win_button(
-                "结束任务",
+                t("结束任务", "End task"),
                 app.selected_process.is_some(),
                 Message::KillSelected,
             ),
@@ -566,7 +567,7 @@ fn footer_bar(app: &App) -> iced::Element<'_, Message> {
     )
     .padding([6, 10])
     .style(|_| container::Style {
-        background: Some(iced::Background::Color(theme::STRIP_BG)),
+        background: Some(iced::Background::Color(theme::WINDOW_BG)),
         border: iced::Border {
             color: theme::BORDER,
             width: 1.0,
@@ -638,10 +639,10 @@ pub fn summary_view(app: &App) -> iced::Element<'_, Message> {
     let list = scrollable(container(col).width(Fill)).height(Fill);
     let footer = container(
         row![
-            win_button("详细信息(D)", true, Message::ProcSummaryToggled(false)),
+            win_button(t("详细信息(D)", "Details(D)"), true, Message::ProcSummaryToggled(false)),
             Space::new().width(Fill),
             win_button(
-                "结束任务",
+                t("结束任务", "End task"),
                 app.selected_process.is_some(),
                 Message::KillSelected,
             ),
@@ -650,7 +651,7 @@ pub fn summary_view(app: &App) -> iced::Element<'_, Message> {
     )
     .padding([6, 10])
     .style(|_| container::Style {
-        background: Some(iced::Background::Color(theme::STRIP_BG)),
+        background: Some(iced::Background::Color(theme::WINDOW_BG)),
         border: iced::Border {
             color: theme::BORDER,
             width: 1.0,

@@ -1,17 +1,21 @@
 //! 历史回溯页（30 天资源历史；Win10 应用历史页的 Linux 口径改造：
 //! 无 SRUM 按应用数据源，改为 CPU/内存/网络 系统级区间曲线）。
 
+use crate::i18n::t;
+use crate::tformat;
 use super::{graph::UI_FONT, theme, App, Message};
 use iced::widget::{button, column, container, row, scrollable, text};
 use iced::{Element, Fill};
 
 /// 区间选择（24 小时 / 7 天 / 30 天）
-const RANGES: [(u32, &str); 3] = [(1, "24 小时"), (7, "7 天"), (30, "30 天")];
+fn ranges() -> [(u32, &'static str); 3] {
+    [(1, t("24 小时", "24 hours")), (7, t("7 天", "7 days")), (30, t("30 天", "30 days"))]
+}
 
 pub fn view(app: &App) -> Element<'_, Message> {
     // 区间切换（Win10 应用历史页顶部口径）
     let mut range_row = row![].spacing(6);
-    for (days, label) in RANGES {
+    for (days, label) in ranges() {
         let selected = app.history_days == days;
         range_row = range_row.push(
             button(text(label.to_string()).size(12).font(UI_FONT))
@@ -41,9 +45,9 @@ pub fn view(app: &App) -> Element<'_, Message> {
     let n = app.history_points.len();
     let empty = app.history_points.is_empty();
     let summary_text: String = if empty {
-        "暂无历史数据（每分钟记录一次，使用一段时间后可回溯）".to_string()
+        t("暂无历史数据（每分钟记录一次，使用一段时间后可回溯）", "No history data yet (recorded once per minute; available after some use)").to_string()
     } else {
-        format!("共 {} 条记录（1 分钟粒度）", n)
+        tformat!("共 {} 条记录（1 分钟粒度）", "{} records (1-minute granularity)", n)
     };
     let summary = text(summary_text)
     .size(12)
@@ -84,9 +88,9 @@ pub fn view(app: &App) -> Element<'_, Message> {
                 row![
                     text(a.to_string()).size(12).font(UI_FONT).color(theme::TEXT_DIM),
                     iced::widget::Space::new().width(20),
-                    text(format!("均值 {}", b)).size(13).font(UI_FONT),
+                    text(tformat!("均值 {}", "Average {}", b)).size(13).font(UI_FONT),
                     iced::widget::Space::new().width(24),
-                    text(format!("峰值 {}", c)).size(13).font(UI_FONT),
+                    text(tformat!("峰值 {}", "Peak {}", c)).size(13).font(UI_FONT),
                 ]
                 .align_y(iced::alignment::Vertical::Center),
             )
@@ -96,8 +100,8 @@ pub fn view(app: &App) -> Element<'_, Message> {
         };
         stats = stats
             .push(line("CPU", format!("{:.1}%", cpu_avg), format!("{:.1}%", cpu_max)))
-            .push(line("内存", format!("{:.1} GB", mem_avg), format!("{:.1} GB", mem_max)))
-            .push(line("网络", fmt_bps(net_avg), fmt_bps(net_max)));
+            .push(line(t("内存", "Memory"), format!("{:.1} GB", mem_avg), format!("{:.1} GB", mem_max)))
+            .push(line(t("网络", "Network"), fmt_bps(net_avg), fmt_bps(net_max)));
     }
 
     column![

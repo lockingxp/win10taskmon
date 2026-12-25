@@ -136,6 +136,11 @@ fn toggle_panel() {
 const POLL_MS: u64 = 120;
 /// owner 轮询间隔（每 N 轮检查一次，≈0.6s，对齐原项目轮询节奏）
 const OWNER_POLL_ROUNDS: u32 = 5;
+/// 主动内容轮询周期（每 N 次 owner 检查无条件 convert TARGETS 抓一次内容，
+/// 按内容 hash 去重；N=5 时约 3s 一次）。同一窗口连续复制（如浏览器里
+/// 多次 Ctrl+C、UKUI 剪贴板代理窗口）时 owner 不变，仅靠 owner 变化触发
+/// 会漏采新内容。
+const CONTENT_POLL_ROUNDS: u32 = 5;
 
 /// 抓取中的状态
 struct Capture {
@@ -251,6 +256,7 @@ fn run() {
     let mut capture: Option<Capture> = None;
     let mut paste: Option<Paste> = None;
     let mut merge: Option<(u64, Instant)> = None;
+    let mut content_round: u32 = 0;
     let mut round: u32 = OWNER_POLL_ROUNDS; // 首轮立即采当前剪贴板
 
     loop {
@@ -322,7 +328,7 @@ fn run() {
             }
         }
 
-        // ---- owner 轮询采集 ----
+        // ---- owner 轮询采集 + 主动内容轮询 ----
         round += 1;
         if round >= OWNER_POLL_ROUNDS {
             round = 0;
@@ -332,39 +338,52 @@ fn run() {
                 .and_then(|c| c.reply().ok())
             {
                 let owner = reply.owner;
-                if owner != last_owner && owner != win && owner != x11rb::NONE {
-                    // 原版 exclude_apps：来源应用 WM_CLASS 子串命中则不采集
-                    let excluded = {
-                        let cfg = crate::config::Config::load();
-                        let list: Vec<String> = cfg
-                            .clipboard_exclude_apps
-                            .split(',')
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_lowercase)
-                            .collect();
-                        if list.is_empty() {
-                            false
-                        } else {
-                            query_wm_class(&conn, owner, a_wm_class)
-                                .map(|cls| cls.to_lowercase())
-                                .map(|cls| list.iter().any(|x| cls.contains(x.as_str())))
-                                .unwrap_or(false)
+                if owner != win && owner != x11rb::NONE {
+                    let changed = owner != last_owner;
+                    // owner 变化 → 立即抓取；同一 owner 连续复制时按固定周期
+                    // 主动抓取（内容 hash 去重兜底），避免漏采新内容。
+                    let mut want = changed;
+                    if !want {
+                        content_round += 1;
+                        if content_round >= CONTENT_POLL_ROUNDS {
+                            content_round = 0;
+                            want = true;
                         }
-                    };
-                    if excluded {
-                        last_owner = owner; // 视为已处理，不再问 TARGETS
-                    } else {
-                        last_owner = owner;
-                        // 先问 TARGETS，再按目标抓内容
-                        let _ = conn.convert_selection(
-                            win,
-                            a_clipboard,
-                            a_targets,
-                            a_prop,
-                            x11rb::CURRENT_TIME,
-                        );
-                        let _ = conn.flush();
+                    }
+                    if want {
+                        // 原版 exclude_apps：来源应用 WM_CLASS 子串命中则不采集
+                        let excluded = {
+                            let cfg = crate::config::Config::load();
+                            let list: Vec<String> = cfg
+                                .clipboard_exclude_apps
+                                .split(',')
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_lowercase)
+                                .collect();
+                            if list.is_empty() {
+                                false
+                            } else {
+                                query_wm_class(&conn, owner, a_wm_class)
+                                    .map(|cls| cls.to_lowercase())
+                                    .map(|cls| list.iter().any(|x| cls.contains(x.as_str())))
+                                    .unwrap_or(false)
+                            }
+                        };
+                        if excluded {
+                            last_owner = owner;
+                        } else {
+                            last_owner = owner;
+                            // 先问 TARGETS，再按目标抓内容
+                            let _ = conn.convert_selection(
+                                win,
+                                a_clipboard,
+                                a_targets,
+                                a_prop,
+                                x11rb::CURRENT_TIME,
+                            );
+                            let _ = conn.flush();
+                        }
                     }
                 }
             }
@@ -591,10 +610,13 @@ fn store_captured(kind: ClipKind, data: &[u8], merge: &mut Option<(u64, Instant)
     if cfg.clipboard_privacy {
         return;
     }
-    // 原版 merge_ms：同内容 80ms 内重复复制 → duplicate，不刷新排序
+    // 原版 merge_ms：同内容 80ms 内重复复制 → duplicate，不刷新排序；
+    // 主动轮询（约 3s 周期）会反复读到同一内容，故同内容在轮询窗口内
+    // （POLL_DEDUP_MS）一律跳过，避免同一内容每轮被重新置顶/刷新时间。
     let hash = super::fnv1a(data);
+    const POLL_DEDUP_MS: u64 = 8_000;
     if let Some((h, t)) = merge.as_ref() {
-        if *h == hash && t.elapsed() <= std::time::Duration::from_millis(super::MERGE_MS) {
+        if *h == hash && t.elapsed() <= std::time::Duration::from_millis(POLL_DEDUP_MS) {
             return;
         }
     }

@@ -8,6 +8,8 @@
 //! - 右键菜单：显示项勾选（网速/CPU/内存/Swap/磁盘）、退出；
 //! - 防双开：panel.pid 记录存活进程。
 
+use crate::i18n::t;
+use crate::tformat;
 use super::panel_config_path;
 use iced::futures::SinkExt;
 use iced::widget::{container, mouse_area, row, text};
@@ -392,7 +394,7 @@ impl Panel {
         }
         if self.cfg.show_mem {
             r = r.push(
-                text(format!("内存 {:.0}%", self.data.mem_pct))
+                text(tformat!("内存 {:.0}%", "Memory {:.0}%", self.data.mem_pct))
                     .size(self.cfg.font_size)
                     .font(PANEL_FONT)
                     .color(self.cfg.fg),
@@ -408,7 +410,7 @@ impl Panel {
         }
         if self.cfg.show_disk {
             r = r.push(
-                text(format!("磁盘 {:.0}%", self.data.disk_pct))
+                text(tformat!("磁盘 {:.0}%", "Disk {:.0}%", self.data.disk_pct))
                     .size(self.cfg.font_size)
                     .font(PANEL_FONT)
                     .color(self.cfg.fg),
@@ -534,12 +536,12 @@ fn menu_row(s: &str, checked: bool, msg: Message) -> Element<'static, Message> {
 
 fn menu_view(cfg: &PanelConfig) -> Element<'static, Message> {
     let items: [(&str, bool, u8); 6] = [
-        ("网速", cfg.show_net, 0),
+        (t("网速", "Network"), cfg.show_net, 0),
         ("CPU", cfg.show_cpu, 1),
-        ("内存", cfg.show_mem, 2),
+        (t("内存", "Memory"), cfg.show_mem, 2),
         ("Swap", cfg.show_swap, 3),
-        ("磁盘", cfg.show_disk, 4),
-        ("退出面板", false, 255),
+        (t("磁盘", "Disk"), cfg.show_disk, 4),
+        (t("退出面板", "Exit panel"), false, 255),
     ];
     items
         .into_iter()
@@ -559,11 +561,12 @@ pub fn run() -> iced::Result {
     cfg.menu_open = menu_open_from_args();
     let (x, y) = dock_origin(&cfg, cfg.window_size());
     let font = load_cjk_font();
+    crate::i18n::init(!font.is_empty());
 
     let mut app = iced::application(panel_new, Panel::update, Panel::view)
         .subscription(Panel::subscription)
         .theme(|_: &Panel| Theme::Light)
-        .title("任务栏信息")
+        .title(t("任务栏信息", "Taskbar info"))
         // 独立 application_id：避免任务栏把面板与主程序归为一组
         .window(window::Settings {
             platform_specific: window::settings::PlatformSpecific {

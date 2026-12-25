@@ -1,6 +1,8 @@
 //! 用户页（Win10 Users 页口径：用户/会话/CPU/内存 列；
 //! 每个登录会话一行，资源占用按该用户全部进程聚合）。
 
+use crate::i18n::t;
+use crate::tformat;
 use super::{graph::UI_FONT, theme, App, Message};
 use crate::collectors::users::{uid_to_name, UserSession};
 use iced::widget::{column, container, row, scrollable, text};
@@ -21,11 +23,11 @@ fn cell(s: String, w: f32, c: iced::Color, size: f32) -> iced::Element<'static, 
 
 pub fn view(app: &App) -> Element<'_, Message> {
     let header = row![
-        cell("用户".into(), W_USER, theme::TEXT, 12.0),
-        cell("会话".into(), W_SESSION, theme::TEXT, 12.0),
-        cell("登录时间".into(), W_TIME, theme::TEXT, 12.0),
+        cell(t("用户", "Users").into(), W_USER, theme::TEXT, 12.0),
+        cell(t("会话", "Session").into(), W_SESSION, theme::TEXT, 12.0),
+        cell(t("登录时间", "Logon time").into(), W_TIME, theme::TEXT, 12.0),
         cell("CPU".into(), W_CPU, theme::TEXT, 12.0),
-        cell("内存".into(), W_MEM, theme::TEXT, 12.0),
+        cell(t("内存", "Memory").into(), W_MEM, theme::TEXT, 12.0),
     ]
     .padding([6, 10]);
 
@@ -44,7 +46,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
     let sessions: &[UserSession] = &app.sessions;
     let mut list = column![].spacing(0);
     if sessions.is_empty() {
-        list = list.push(container(text("未读取到登录会话（who -u）")).padding(20));
+        list = list.push(container(text(t("未读取到登录会话（who -u）", "No logon sessions found (who -u)"))).padding(20));
     }
     for s in sessions {
         // 会话用户的 uid：从 /etc/passwd 名字反查
@@ -84,7 +86,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
             .height(Fill),
         container(
             row![
-                text(format!("用户 {}", app.sessions.len()))
+                text(tformat!("用户 {}", "User {}", app.sessions.len()))
                     .size(12)
                     .font(UI_FONT)
                     .color(theme::TEXT_DIM)

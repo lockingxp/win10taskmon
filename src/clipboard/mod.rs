@@ -18,6 +18,7 @@
 pub mod monitor;
 pub mod panel;
 
+use crate::i18n::t;
 use std::path::PathBuf;
 
 /// 条目类别：文本 / 图片 / 文件（uri-list）/ 链接（单 http URI）——与原版 KIND_LABEL 口径一致
@@ -50,10 +51,10 @@ impl ClipKind {
     /// 原版 kind_label 中文标签
     pub fn label(self) -> &'static str {
         match self {
-            ClipKind::Text => "文本",
-            ClipKind::Image => "图片",
-            ClipKind::File => "文件",
-            ClipKind::Link => "链接",
+            ClipKind::Text => t("文本", "Text"),
+            ClipKind::Image => t("图片", "Image"),
+            ClipKind::File => t("文件", "Files"),
+            ClipKind::Link => t("链接", "Links"),
         }
     }
 }

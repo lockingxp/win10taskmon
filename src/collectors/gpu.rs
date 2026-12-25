@@ -334,6 +334,29 @@ fn detect_gpus() -> Vec<GpuInfo> {
     gpus
 }
 
+/// 判断某 DRM card 是否有已连接显示器的输出（cardN-HDMI-A-1/status=connected）。
+/// Win10 编号规则：连接显示器的卡排 GPU 0，纯核显/无输出卡排后。
+fn card_has_connected_output(card: &std::path::Path) -> bool {
+    let Some(card_name) = card.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let Ok(entries) = std::fs::read_dir("/sys/class/drm") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.starts_with(card_name) && name.contains('-') {
+            if let Ok(status) = std::fs::read_to_string(entry.path().join("status")) {
+                if status.trim() == "connected" {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// 通过 sysfs 枚举 GPU（读 PCI vendor/device ID 与 uevent）
 fn detect_gpus_sysfs() -> Vec<GpuInfo> {
     let Ok(entries) = std::fs::read_dir("/sys/class/drm") else {
@@ -351,8 +374,10 @@ fn detect_gpus_sysfs() -> Vec<GpuInfo> {
         .collect();
     cards.sort();
 
-    let mut out = Vec::new();
+    // 记录每张卡是否接有显示器，用于稳定排序：接显示器的卡排 GPU 0
+    let mut out: Vec<(bool, GpuInfo)> = Vec::new();
     for card in cards {
+        let has_display = card_has_connected_output(&card);
         let dev = card.join("device");
         let vendor_id = read_hex_u16(&dev.join("vendor"));
         let Some(vendor_id) = vendor_id else { continue };
@@ -365,13 +390,19 @@ fn detect_gpus_sysfs() -> Vec<GpuInfo> {
         }
         let name = lookup_pci_name(vendor_id, device_id)
             .unwrap_or_else(|| format!("GPU {:04x}:{:04x}", vendor_id, device_id.unwrap_or(0)));
-        out.push(GpuInfo {
-            name,
-            vendor,
-            ..Default::default()
-        });
+        out.push((
+            has_display,
+            GpuInfo {
+                name,
+                vendor,
+                ..Default::default()
+            },
+        ));
     }
-    out
+    // 稳定排序：接显示器的卡在前（GPU 0），未接显示器的核显/独显排后；
+    // 同组内维持 card 编号顺序。
+    out.sort_by(|a, b| b.0.cmp(&a.0));
+    out.into_iter().map(|(_, g)| g).collect()
 }
 
 /// 读 sysfs 中的十六进制数值（`0x1ec8` 形式）

@@ -13,6 +13,7 @@
 //! - 进程 CPU：自研 /proc/<pid>/stat 单次解析，进程 ΔCPU 时间 / 全机 Δ total
 //!   （占满 1 核 = 100/N%，整机满载 = 100%），见 `win10_process_cpu`
 
+use crate::i18n::t;
 use std::collections::HashMap;
 
 use procfs::CurrentSI;
@@ -938,7 +939,7 @@ impl ProcStatCollector {
         if wifi {
             "Wi-Fi".to_string()
         } else {
-            "以太网".to_string()
+            t("以太网", "Ethernet").to_string()
         }
     }
 

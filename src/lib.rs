@@ -6,6 +6,7 @@ pub mod config;
 pub mod core;
 pub mod dbus_wire;
 pub mod diagnose;
+pub mod i18n;
 pub mod taskbar;
 pub mod tray;
 pub mod tray_icon;

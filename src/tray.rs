@@ -21,6 +21,8 @@
 //!
 //! 若会话总线不可用（如无头环境），后台线程静默退出，不影响主程序。
 
+use crate::i18n::t;
+use crate::tformat;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -42,8 +44,10 @@ static MEM_PERCENT_X100: AtomicU32 = AtomicU32::new(0);
 
 /// 业务名（SNI well-known bus name 后缀）
 const SNI_ID: &str = "win10taskmon";
-/// 主窗口标题（用于点击托盘时定位并激活）
-const MAIN_WINDOW_TITLE: &str = "任务管理器";
+/// 主窗口标题（用于点击托盘时定位并激活，与 App 窗口标题一致）
+fn main_window_title() -> &'static str {
+    t("任务管理器", "Task Manager")
+}
 /// SNI 对象路径
 const SNI_PATH: &str = "/StatusNotifierItem";
 /// SNI 接口名
@@ -395,7 +399,7 @@ fn current_props() -> Vec<(String, PropValue)> {
     vec![
         ("Category".into(), PropValue::Str("System".into())),
         ("Id".into(), PropValue::Str(SNI_ID.into())),
-        ("Title".into(), PropValue::Str("任务管理器".into())),
+        ("Title".into(), PropValue::Str(t("任务管理器", "Task Manager").into())),
         ("Status".into(), PropValue::Str("Active".into())),
         // 置空：强制宿主使用 IconPixmap 位图
         ("IconName".into(), PropValue::Str(String::new())),
@@ -406,7 +410,7 @@ fn current_props() -> Vec<(String, PropValue)> {
             PropValue::ToolTip {
                 icon_name: String::new(),
                 icons: Vec::new(),
-                title: "任务管理器".into(),
+                title: t("任务管理器", "Task Manager").into(),
                 description: tooltip_desc(),
             },
         ),
@@ -421,7 +425,7 @@ fn current_props() -> Vec<(String, PropValue)> {
 fn tooltip_desc() -> String {
     let cpu = cpu_percent();
     let mem = mem_percent();
-    format!("CPU {cpu:.0}%  内存 {mem:.0}%")
+    tformat!("CPU {cpu:.0}%  内存 {mem:.0}%", "CPU {cpu:.0}%  Memory {mem:.0}%")
 }
 
 /// 按属性名取当前值。
@@ -590,7 +594,7 @@ fn activate_main_window() {
             }
             String::from_utf8(prop.value).ok()
         })();
-        if title.as_deref() == Some(MAIN_WINDOW_TITLE) {
+        if title.as_deref() == Some(main_window_title()) {
             let _ = conn.map_window(win);
             let _ = conn.configure_window(
                 win,

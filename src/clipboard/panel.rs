@@ -11,6 +11,8 @@
 //! CLIPBOARD 后发 Ctrl+V，面板随即退出（焦点回到目标窗口）。
 //! 采集由主程序的 monitor 线程负责，面板只读索引文件。
 
+use crate::i18n::t;
+use crate::tformat;
 use super::{ClipEntry, ClipKind};
 use crate::taskbar::panel::{load_cjk_font, set_taskbar_hidden, PANEL_FONT};
 use iced::futures::SinkExt;
@@ -206,11 +208,11 @@ impl Tab {
     const ALL: [Tab; 5] = [Tab::All, Tab::Text, Tab::Image, Tab::File, Tab::Link];
     fn label(self) -> &'static str {
         match self {
-            Tab::All => "全部",
-            Tab::Text => "文本",
-            Tab::Image => "图片",
-            Tab::File => "文件",
-            Tab::Link => "链接",
+            Tab::All => t("全部", "All"),
+            Tab::Text => t("文本", "Text"),
+            Tab::Image => t("图片", "Image"),
+            Tab::File => t("文件", "Files"),
+            Tab::Link => t("链接", "Links"),
         }
     }
 }
@@ -308,7 +310,7 @@ impl ClipPanel {
             .filter(|e| {
                 f.is_empty()
                     || e.preview.to_lowercase().contains(&f)
-                    || (e.kind == ClipKind::Image && "图片 image".contains(&f))
+                    || (e.kind == ClipKind::Image && t("图片 image", "Image").contains(&f))
             })
             .collect()
     }
@@ -403,9 +405,9 @@ impl ClipPanel {
 
         // 标题行（对齐 Python .header：白底 + 1px #ededed 底线，margin 16/12/10/10）
         let mut header = row![
-            text("剪贴板").size(15).font(PANEL_FONT_BOLD).color(color!(0x1a1a1a)),
+            text(t("剪贴板", "Clipboard")).size(15).font(PANEL_FONT_BOLD).color(color!(0x1a1a1a)),
             hspace(),
-            link_button("全部清除", 12.0, Message::ClearAll),
+            link_button(t("全部清除", "Clear all"), 12.0, Message::ClearAll),
         ]
         .spacing(6);
         if self.enhanced {
@@ -522,7 +524,7 @@ impl ClipPanel {
             .into();
 
         row![tabs, hspace(),
-            text_input("搜索剪贴板历史", &self.filter)
+            text_input(t("搜索剪贴板历史", "Search clipboard history"), &self.filter)
                 .size(12)
                 .font(PANEL_FONT)
                 .width(190.0)
@@ -572,7 +574,7 @@ impl ClipPanel {
     fn enhanced_statusbar(&self, total: usize, pinned: usize) -> Element<'_, Message> {
         let privacy = self.cfg.clipboard_privacy;
         let mut left = row![
-            text(format!("共 {total} 项 · 已固定 {pinned} 项"))
+            text(tformat!("共 {total} 项 · 已固定 {pinned} 项", "{total} items · {pinned} pinned"))
                 .size(10)
                 .font(PANEL_FONT)
                 .color(color!(0x767676)),
@@ -580,7 +582,7 @@ impl ClipPanel {
         .spacing(8);
         if privacy {
             left = left.push(
-                text("· 隐私模式：不记录历史")
+                text(t("· 隐私模式：不记录历史", "· Privacy mode: history not recorded"))
                     .size(10)
                     .font(PANEL_FONT_BOLD)
                     .color(color!(0xc75600)),
@@ -588,7 +590,7 @@ impl ClipPanel {
         }
         container(
             row![left, hspace(),
-                text("1-9 快速粘贴   ·   Esc 关闭")
+                text(t("1-9 快速粘贴   ·   Esc 关闭", "1-9 quick paste   ·   Esc close"))
                     .size(10)
                     .font(PANEL_FONT)
                     .color(color!(0x767676)),
@@ -629,7 +631,7 @@ impl ClipPanel {
                 text(label).size(12).font(PANEL_FONT).color(color!(0x1a1a1a)),
                 hspace(),
                 button(
-                    text(if on { "开" } else { "关" })
+                    text(if on { t("开", "On") } else { t("关", "Off") })
                         .size(11)
                         .font(PANEL_FONT)
                         .color(if on { color!(0xffffff) } else { color!(0x555555) }),
@@ -688,35 +690,35 @@ impl ClipPanel {
         let input_style = input_style;
         let body = column![
             row![
-                text("剪贴板设置").size(15).font(PANEL_FONT_BOLD).color(color!(0x1a1a1a)),
+                text(t("剪贴板设置", "Clipboard settings")).size(15).font(PANEL_FONT_BOLD).color(color!(0x1a1a1a)),
                 hspace(),
-                link_button("返回", 12.0, Message::SettingsClose),
+                link_button(t("返回", "Back"), 12.0, Message::SettingsClose),
             ],
-            heading("界面样式"),
-            choice("Win10 原生精简", !self.enhanced, Message::StyleSwitch),
-            choice("增强版（分类 / 搜索 / 状态栏 / 徽章）", self.enhanced, Message::StyleSwitch),
-            heading("常规"),
-            field("全局快捷键",
+            heading(t("界面样式", "Interface style")),
+            choice(t("Win10 原生精简", "Win10 native compact"), !self.enhanced, Message::StyleSwitch),
+            choice(t("增强版（分类 / 搜索 / 状态栏 / 徽章）", "Enhanced (tabs / search / status bar / badges)"), self.enhanced, Message::StyleSwitch),
+            heading(t("常规", "General")),
+            field(t("全局快捷键", "Global hotkey"),
                 text_input("Super+V", &cfg.clipboard_hotkey)
                     .size(12).font(PANEL_FONT).width(150.0).padding([4, 8])
                     .style(input_style).on_input(Message::HotkeyChanged).into()),
-            field("历史记录上限",
+            field(t("历史记录上限", "History limit"),
                 text_input("50", &max_items)
                     .size(12).font(PANEL_FONT).width(90.0).padding([4, 8])
                     .style(input_style).on_input(Message::MaxItemsChanged).into()),
-            heading("历史记录策略（三选一，互斥）"),
-            choice("保存历史到磁盘（重启后保留）", policy == HistoryPolicy::Persist,
+            heading(t("历史记录策略（三选一，互斥）", "History policy (choose one, mutually exclusive)")),
+            choice(t("保存历史到磁盘（重启后保留）", "Save history to disk (kept after restart)"), policy == HistoryPolicy::Persist,
                 Message::HistoryPolicySelected(HistoryPolicy::Persist)),
-            choice("仅本次会话记录（不落盘，退出清空）", policy == HistoryPolicy::Memory,
+            choice(t("仅本次会话记录（不落盘，退出清空）", "Session only (no disk, cleared on exit)"), policy == HistoryPolicy::Memory,
                 Message::HistoryPolicySelected(HistoryPolicy::Memory)),
-            choice("隐私模式（不记录任何历史）", policy == HistoryPolicy::Privacy,
+            choice(t("隐私模式（不记录任何历史）", "Privacy mode (do not record any history)"), policy == HistoryPolicy::Privacy,
                 Message::HistoryPolicySelected(HistoryPolicy::Privacy)),
-            heading("自动清理与排除"),
-            field("自动清除(分钟, 0=关闭)",
+            heading(t("自动清理与排除", "Auto-clear and exclusions")),
+            field(t("自动清除(分钟, 0=关闭)", "Auto-clear (minutes, 0=off)"),
                 text_input("0", &auto_clear)
                     .size(12).font(PANEL_FONT).width(90.0).padding([4, 8])
                     .style(input_style).on_input(Message::AutoClearMinutesChanged).into()),
-            container(toggle("重启时清空未固定条目", cfg.clipboard_clear_on_reboot,
+            container(toggle(t("重启时清空未固定条目", "Clear unpinned items on restart"), cfg.clipboard_clear_on_reboot,
                 Message::ClearOnRebootToggled(!cfg.clipboard_clear_on_reboot)))
                 .padding([8, 10])
                 .style(|_| container::Style {
@@ -724,7 +726,7 @@ impl ClipPanel {
                     border: iced::Border { color: color!(0xe2e2e2), width: 1.0, radius: 3.0.into() },
                     ..Default::default()
                 }),
-            container(toggle("登录时自动启动", cfg.clipboard_autostart,
+            container(toggle(t("登录时自动启动", "Start at logon"), cfg.clipboard_autostart,
                 Message::AutostartToggled(!cfg.clipboard_autostart)))
                 .padding([8, 10])
                 .style(|_| container::Style {
@@ -732,14 +734,14 @@ impl ClipPanel {
                     border: iced::Border { color: color!(0xe2e2e2), width: 1.0, radius: 3.0.into() },
                     ..Default::default()
                 }),
-            text("排除的应用（WM_CLASS，逗号分隔）")
+            text(t("排除的应用（WM_CLASS，逗号分隔）", "Excluded apps (WM_CLASS, comma-separated)"))
                 .size(11).font(PANEL_FONT).color(color!(0x767676)),
-            text_input("如：firefox, chromium, gnome-terminal", &cfg.clipboard_exclude_apps)
+            text_input(t("如：firefox, chromium, gnome-terminal", "e.g. firefox, chromium, gnome-terminal"), &cfg.clipboard_exclude_apps)
                 .size(12).font(PANEL_FONT).padding([6, 8])
                 .style(input_style).on_input(Message::ExcludeAppsChanged),
-            text("合规提示：仅本地保存、不云同步；X11 下任意进程可读剪贴板，勿记录口令或涉密信息。")
+            text(t("合规提示：仅本地保存、不云同步；X11 下任意进程可读剪贴板，勿记录口令或涉密信息。", "Compliance note: local only, no cloud sync; on X11 any process can read the clipboard, so do not record passwords or sensitive data."))
                 .size(10).font(PANEL_FONT).color(color!(0xc75600)),
-            text("样式/热键变更重启生效；其余即时写回配置")
+            text(t("样式/热键变更重启生效；其余即时写回配置", "Style/hotkey changes take effect after restart; all others are saved immediately"))
                 .size(10).font(PANEL_FONT).color(color!(0x9a9a9a)),
         ]
         .spacing(8);
@@ -763,11 +765,11 @@ fn empty_view() -> Element<'static, Message> {
             svg(svg::Handle::from_memory(clip.into_bytes()))
                 .width(48.0)
                 .height(48.0),
-            text("剪贴板为空")
+            text(t("剪贴板为空", "Clipboard is empty"))
                 .size(14)
                 .font(PANEL_FONT_BOLD)
                 .color(color!(0x4a4a4a)),
-            text("复制文本、图片或文件后，按 Win+V 查看历史")
+            text(t("复制文本、图片或文件后，按 Win+V 查看历史", "Copy text, an image or files, then press Win+V to view history"))
                 .size(11)
                 .font(PANEL_FONT)
                 .color(color!(0x8a8a8a)),
@@ -792,7 +794,7 @@ fn thumb_box(box_wh: (f32, f32), e: &ClipEntry) -> Element<'static, Message> {
             .content_fit(iced::ContentFit::Contain)
             .into();
     }
-    container(text("[图片]").size(11).font(PANEL_FONT).color(color!(0x8a8a8a)))
+    container(text(t("[图片]", "[Image]")).size(11).font(PANEL_FONT).color(color!(0x8a8a8a)))
         .width(box_wh.0)
         .height(box_wh.1)
         .center_x(Length::Fill)
@@ -844,7 +846,7 @@ fn native_row(e: &ClipEntry) -> Element<'static, Message> {
     let kind = e.kind;
     let pinned = e.pinned;
     let preview = if e.kind == ClipKind::Image {
-        "[图片]".to_string()
+        t("[图片]", "[Image]").to_string()
     } else {
         let s = e.preview.replace(['\n', '\r'], " ");
         let chars: Vec<char> = s.chars().collect();
@@ -925,10 +927,10 @@ fn native_row(e: &ClipEntry) -> Element<'static, Message> {
 
 fn kind_label(kind: ClipKind) -> &'static str {
     match kind {
-        ClipKind::Text => "文本",
-        ClipKind::Image => "图片",
-        ClipKind::File => "文件",
-        ClipKind::Link => "链接",
+        ClipKind::Text => t("文本", "Text"),
+        ClipKind::Image => t("图片", "Image"),
+        ClipKind::File => t("文件", "Files"),
+        ClipKind::Link => t("链接", "Links"),
     }
 }
 
@@ -1025,7 +1027,7 @@ fn enhanced_card(e: &ClipEntry, idx: usize) -> Element<'static, Message> {
     footer = footer.push(hspace());
     if pinned {
         footer = footer.push(
-            text("已固定").size(10).font(PANEL_FONT).color(color!(0x8a8a8a)),
+            text(t("已固定", "Pinned")).size(10).font(PANEL_FONT).color(color!(0x8a8a8a)),
         );
     }
     let footer = footer.width(Length::Fill);
@@ -1073,10 +1075,10 @@ fn fmt_ts(ts: u64) -> String {
     let now = super::unix_now();
     let d = now.saturating_sub(ts);
     match d {
-        0..=59 => "刚刚".into(),
-        60..=3599 => format!("{} 分钟前", d / 60),
-        3600..=86_399 => format!("{} 小时前", d / 3600),
-        _ => format!("{} 天前", d / 86_400),
+        0..=59 => t("刚刚", "Just now").into(),
+        60..=3599 => tformat!("{} 分钟前", "{} min ago", d / 60),
+        3600..=86_399 => tformat!("{} 小时前", "{} hr ago", d / 3600),
+        _ => tformat!("{} 天前", "{} days ago", d / 86_400),
     }
 }
 
@@ -1211,6 +1213,7 @@ fn esc_subscription() -> Subscription<Message> {
 pub fn run() -> iced::Result {
     guard_single_instance();
     let font = load_cjk_font();
+    crate::i18n::init(!font.is_empty());
     let style = load_style();
     let (w, h) = if style == "enhanced" {
         (ENHANCED_W, ENHANCED_H)
@@ -1229,7 +1232,7 @@ pub fn run() -> iced::Result {
             ])
         })
         .theme(|_: &ClipPanel| Theme::Light)
-        .title("剪贴板")
+        .title(t("剪贴板", "Clipboard"))
         .window(window::Settings {
             platform_specific: window::settings::PlatformSpecific {
                 application_id: "clipboard_panel".into(),

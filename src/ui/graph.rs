@@ -8,6 +8,7 @@
 //! 设计约束：曲线数据必须直接借用 App 持有的 `RingBuffer`（借用以 &App
 //! 为根，活得过渲染期）；不能引用 view 过程中的临时 Vec。
 
+use crate::i18n::t;
 use iced::widget::canvas::{self, Cache, Geometry, LineDash, Path, Stroke, Text as CanvasText};
 use iced::{mouse, Color, Font, Point, Rectangle, Renderer, Size, Theme};
 
@@ -88,6 +89,8 @@ pub struct PlotGraph<'a, T = f32> {
     pub corner_label: String,
     /// 底部时间轴（左"30 秒"右"0"）
     pub x_labels: bool,
+    /// 缩略图外框颜色覆盖（真机 GPU 0 缩略图为亮蓝 #66b6ff）
+    pub border_override: Option<Color>,
 }
 
 impl<T> PlotGraph<'_, T> {
@@ -176,21 +179,26 @@ fn push_curve(
 fn draw_frame<T: Sample>(frame: &mut canvas::Frame, g: &PlotGraph<'_, T>) {
     let w = frame.width();
     let h = frame.height();
+    let palette = g
+        .series
+        .first()
+        .map(|s| theme::PlotPalette::for_line(s.color))
+        .unwrap_or(theme::PLOT_CPU);
 
     if g.thumbnail {
         // 白底动态缩略图（真机 Win10 1903+ 侧栏：白底 + 序列色边框 +
         // 同色浅填充，随采样实时刷新）
         frame.fill_rectangle(Point::ORIGIN, Size::new(w, h), theme::PLOT_BG);
         draw_series_only(frame, g, 0.0, 0.0, w, h, false);
-        if let Some(c) = g.series.first().map(|s| s.color) {
-            frame.stroke(
-                &Path::rectangle(
-                    Point::new(0.5, 0.5),
-                    Size::new((w - 1.0).max(1.0), (h - 1.0).max(1.0)),
-                ),
-                Stroke::default().with_color(c).with_width(1.0),
-            );
-        }
+        frame.stroke(
+            &Path::rectangle(
+                Point::new(0.5, 0.5),
+                Size::new((w - 1.0).max(1.0), (h - 1.0).max(1.0)),
+            ),
+            Stroke::default()
+                .with_color(g.border_override.unwrap_or(palette.thumb_border))
+                .with_width(1.0),
+        );
         return;
     }
 
@@ -206,13 +214,13 @@ fn draw_frame<T: Sample>(frame: &mut canvas::Frame, g: &PlotGraph<'_, T>) {
     let plot_x0 = left;
     let plot_y1 = top + plot_h;
 
-    // 横向网格（每 10% 量程，真实 Win10 为细密浅网格）
+    // 横向网格（每 10% 量程，真机为同色系浅色细网格）
     for i in 1..10 {
         let y = plot_y1 - plot_h * i as f32 / 10.0;
         frame.stroke(
             &Path::line(Point::new(plot_x0, y), Point::new(plot_x0 + plot_w, y)),
             Stroke::default()
-                .with_color(theme::PLOT_GRID_V)
+                .with_color(palette.grid)
                 .with_width(1.0),
         );
     }
@@ -223,23 +231,23 @@ fn draw_frame<T: Sample>(frame: &mut canvas::Frame, g: &PlotGraph<'_, T>) {
         frame.stroke(
             &Path::line(Point::new(x, top), Point::new(x, plot_y1)),
             Stroke::default()
-                .with_color(theme::PLOT_GRID_H)
+                .with_color(palette.grid)
                 .with_width(1.0),
         );
     }
 
-    // 绘图区外框（极浅灰）
+    // 绘图区外框（真机同色系主色 1px，与浅网格形成清晰边界）
     frame.stroke(
         &Path::rectangle(Point::new(plot_x0, top), Size::new(plot_w, plot_h)),
         Stroke::default()
-            .with_color(theme::PLOT_BORDER)
+            .with_color(palette.line)
             .with_width(1.0),
     );
 
     // 时间轴：左"30 秒"右"0"（真实 Win10 为 30 秒窗口，采样 1s × 30 点）
     if g.x_labels {
         frame.fill_text(CanvasText {
-            content: "30 秒".to_string(),
+            content: t("30 秒", "30 sec").to_string(),
             position: Point::new(plot_x0 + 2.0, plot_y1 + 3.0),
             color: theme::PLOT_TEXT,
             size: 9.0.into(),
@@ -300,7 +308,7 @@ fn draw_series_only<T: Sample>(
     if n < 2 {
         if !thumbnail {
             frame.fill_text(CanvasText {
-                content: "采集中…".to_string(),
+                content: t("采集中…", "Collecting…").to_string(),
                 position: Point::new(x0 + plot_w / 2.0, y0 + plot_h / 2.0),
                 color: theme::PLOT_TEXT,
                 size: 12.0.into(),

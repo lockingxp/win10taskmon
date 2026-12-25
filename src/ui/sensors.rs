@@ -3,6 +3,8 @@
 //! 右侧——选中传感器的大标题、深色历史曲线、统计（当前/最小/最大/临界）。
 //! 无传感器时优雅降级，不影响其它页面。
 
+use crate::i18n::t;
+use crate::tformat;
 use std::collections::HashSet;
 
 use iced::alignment::Vertical;
@@ -38,23 +40,23 @@ pub fn view(app: &App) -> iced::Element<'_, Message> {
 /// 无传感器降级页
 fn empty_state(app: &App) -> iced::Element<'_, Message> {
     let hint = if app.snap.sensors.degraded {
-        "传感器目录扫描出现异常（权限或系统限制）。"
+        t("传感器目录扫描出现异常（权限或系统限制）。", "Error scanning sensor directory (permission or system restriction).")
     } else {
-        "本机 /sys/class/hwmon 与 /sys/class/thermal 均无可读传感器。"
+        t("本机 /sys/class/hwmon 与 /sys/class/thermal 均无可读传感器。", "No readable sensors in /sys/class/hwmon or /sys/class/thermal on this machine.")
     };
 
     container(
         column![
-            text("未检测到传感器").size(22).font(UI_FONT),
+            text(t("未检测到传感器", "No sensors detected")).size(22).font(UI_FONT),
             text(hint.to_string()).size(13).font(UI_FONT),
-            text("可能的原因与处理：").size(13).font(UI_FONT),
-            text("1. CPU 温度：内核需含对应 CPU 温度驱动（本机 zhaoxin_cputemp 已加载）；")
+            text(t("可能的原因与处理：", "Possible causes and remedies:")).size(13).font(UI_FONT),
+            text(t("1. CPU 温度：内核需含对应 CPU 温度驱动（本机 zhaoxin_cputemp 已加载）；", "1. CPU temperature: the kernel needs the matching CPU temperature driver (zhaoxin_cputemp is loaded on this machine);"))
                 .size(12)
                 .font(UI_FONT),
-            text("2. 风扇/电压：需 root 手动运行 sensors-detect 扫描 Super-I/O（本程序不会代为执行）；")
+            text(t("2. 风扇/电压：需 root 手动运行 sensors-detect 扫描 Super-I/O（本程序不会代为执行）；", "2. Fan/voltage: run sensors-detect as root to scan Super-I/O (this program will not do it for you);"))
                 .size(12)
                 .font(UI_FONT),
-            text("3. 运行 `win10taskmon diagnose` 查看只读诊断清单。")
+            text(t("3. 运行 `win10taskmon diagnose` 查看只读诊断清单。", "3. Run `win10taskmon diagnose` for a read-only diagnostic list."))
                 .size(12)
                 .font(UI_FONT),
         ]
@@ -116,6 +118,7 @@ fn sensor_item<'a>(app: &'a App, p: &'a MetricPoint) -> iced::Element<'a, Messag
         .unwrap_or_default();
 
     let graph = PlotGraph {
+        border_override: None,
         series,
         y_max,
         y_label: YLabel::Plain,
@@ -133,7 +136,7 @@ fn sensor_item<'a>(app: &'a App, p: &'a MetricPoint) -> iced::Element<'a, Messag
 
     let mut label_text = p.label.clone();
     if p.placeholder {
-        label_text.push_str("（占位值?）");
+        label_text.push_str(t("（占位值?）", "(placeholder?)"));
     }
 
     button(
@@ -202,7 +205,7 @@ fn over_threshold(app: &App, p: &MetricPoint) -> bool {
 fn sensor_value_text(p: &MetricPoint) -> String {
     let unit = p.kind.unit();
     if p.placeholder {
-        format!("{:.1} {}（占位值?）", p.value, unit)
+        tformat!("{:.1} {}（占位值?）", "{:.1} {} (placeholder?)", p.value, unit)
     } else {
         format!("{:.1} {}", p.value, unit)
     }
@@ -218,7 +221,7 @@ fn detail_panel(app: &App) -> iced::Element<'_, Message> {
         .iter()
         .find(|p| Some(&p.id) == app.selected_sensor.as_ref())
     else {
-        return container(text("选择左侧传感器查看曲线"))
+        return container(text(t("选择左侧传感器查看曲线", "Select a sensor on the left to view its curve")))
             .width(Fill)
             .height(Fill)
             .align_x(Center)
@@ -227,7 +230,7 @@ fn detail_panel(app: &App) -> iced::Element<'_, Message> {
     };
 
     let Some(rb) = app.hist.sensors.get(&point.id) else {
-        return container(text("等待采样数据…"))
+        return container(text(t("等待采样数据…", "Waiting for samples…")))
             .width(Fill)
             .height(Fill)
             .align_x(Center)
@@ -257,6 +260,7 @@ fn detail_panel(app: &App) -> iced::Element<'_, Message> {
     .align_y(Vertical::Center);
 
     let graph = PlotGraph {
+        border_override: None,
         series: vec![PlotSeries {
             values: rb,
             color,
@@ -289,34 +293,34 @@ fn detail_panel(app: &App) -> iced::Element<'_, Message> {
     };
 
     let stat_row = row![
-        stat("当前", format!("{:.1}{}", point.value, point.kind.unit())),
+        stat(t("当前", "Current"), format!("{:.1}{}", point.value, point.kind.unit())),
         stat(
-            "最小",
+            t("最小", "Min"),
             stats
                 .map(|s| format!("{:.1}", s.min))
                 .unwrap_or_else(|| "—".to_string()),
         ),
         stat(
-            "最大",
+            t("最大", "Max"),
             stats
                 .map(|s| format!("{:.1}", s.max))
                 .unwrap_or_else(|| "—".to_string()),
         ),
         stat(
-            "临界",
+            t("临界", "Critical"),
             point
                 .crit
                 .map(|c| format!("{:.0}{}", c, point.kind.unit()))
                 .unwrap_or_else(|| "—".to_string()),
         ),
         stat(
-            "状态",
+            t("状态", "Status"),
             if point.placeholder {
-                "固件占位假值，不参与告警".to_string()
+                t("固件占位假值，不参与告警", "Firmware placeholder value; ignored for alerts").to_string()
             } else if over_threshold(app, point) {
-                "高于阈值".to_string()
+                t("高于阈值", "Above threshold").to_string()
             } else {
-                "正常".to_string()
+                t("正常", "Normal").to_string()
             },
         ),
     ]
