@@ -1,6 +1,6 @@
 # win10taskmon — Win10 风格统一系统监视器
 
-任务管理器（每核 CPU 曲线、进程管理、内存/磁盘/网络）、硬件传感器页、任务栏信息展示面板与剪贴板历史一体化的桌面应用，为**银河麒麟桌面 V10**与**兆芯 KX-7000** 平台适配，纯 Rust 实现。
+任务管理器（每核 CPU 曲线、进程管理、内存/磁盘/网络、CPU 温度）、任务栏信息展示面板与剪贴板历史一体化的桌面应用，为**银河麒麟桌面 V10**与**兆芯 KX-7000** 平台适配，纯 Rust 实现。
 
 ![license](https://img.shields.io/badge/license-MIT-blue)
 
@@ -10,11 +10,11 @@
 
 - **进程页（默认）**：应用/后台进程/系统进程三组可折叠列表（默认关闭进程树，可在「选项」菜单切换）；列头带全机聚合值与迷你进度条，点击排序；CPU/内存/磁盘列热力图（白→黄→橙→红，占用越高颜色越深）；底部右侧 Win10 标准灰按钮「结束任务」（先 SIGTERM，1.5 秒后仍存活则 SIGKILL）。
 - **性能页**：左侧资源栏（CPU/内存/磁盘/网络，白底序列色缩略图+当前值），右侧白底大图（30 秒滑动窗口、浅灰网格、底部 30 秒/0 时间轴，对齐 Win10 真机口径）；CPU 总占用浅蓝面积 + 内核时间灰蓝虚线 + 温度虚线曲线（右键「温度」开关）；每核视图为 8 块白底细框瓦片，**每核温度标注在瓦片右上角**（如「67℃」，与温度曲线同受右键菜单控制）；下方两列统计（利用率/速度/进程/线程/正常运行时间等）。
-- **传感器页**：与性能页同构——左侧按芯片分组的白底缩略图列表，右侧大图 + 当前/最小/最大/临界统计；支持温度（°C）、风扇（RPM）、电压（V）、功率（W）、电流（A）、能量（J）六类 hwmon 语义。**实际可见项取决于 sysfs 是否导出**：目标平台兆芯 `zhaoxin_cputemp` 仅提供温度，风扇/电压需主板 Super-I/O 驱动加载（见「适配边界」第 4 条）；无传感器时优雅降级，不影响其它页面。温度识别不绑定硬件：驱动名（zhaoxin_cputemp/coretemp/k10temp/zenpower）、chip 名含 cpu、label 语义（Core/CPU/Package/Tdie/Tctl）三层规则。
+- **CPU 温度**：不单设传感器页，温度已并入性能页 CPU 视图（总占用曲线的温度虚线 + 每核瓦片右上角标注，见上条与右键「温度」开关）。温度识别不绑定硬件：驱动名（zhaoxin_cputemp/coretemp/k10temp/zenpower）、chip 名含 cpu、label 语义（Core/CPU/Package/Tdie/Tctl）三层规则；**实际可见项取决于 sysfs 是否导出**，目标平台兆芯 `zhaoxin_cputemp` 仅提供温度，无传感器时优雅降级，不影响其它页面。
 - **任务栏信息展示面板**（`taskbar_panel`）：停靠屏幕底部的紧凑信息条，实时显示 CPU / 内存 / Swap / 磁盘占用与网络上下行速率；右键菜单可切换各项显示、调整刷新间隔、呼出主程序与选项。通过「选项」菜单开关，随主程序自启。窗口以 X11 `override_redirect` 创建（绕过窗口管理器映射，不进 `_NET_CLIENT_LIST`），任务栏不将其识别为普通窗口——无窗口按钮、无默认齿轮图标、无悬停预览。
 - **剪贴板历史**（`clipboard_history`）：X11 `CLIPBOARD` 后台采集（`Super+V` 全局热键呼出/收起，与原版 Win+V 语义一致），最多 50 条、80 ms 合并去重、全历史重排序、四类内容（文本/图片/文件/链接），支持隐私模式与按应用排除（WM_CLASS）、选中条目粘回；提供**两种面板样式**（Win10 精简版单列 / 增强版三列卡片+页签+状态栏），可在面板内切换。**默认启用**（占有 Win+V 热键），可经「选项」菜单关闭（关闭时热键随连接释放）。
 - **系统托盘图标**：SNI（StatusNotifierItem / D-Bus）协议，零新依赖实现。图标为**方形槽动态液位位图**（对标 Win10 真机截图：方形内凹槽、内部按 CPU 占用率从底部向上填充，未填充区灰底竖条纹），液位随 CPU 占用连续变化、颜色按负载分级（蓝 <70% / 黄 70–90% / 红 >90%，阈值对齐微软官方 Sysinternals Process Explorer）；提供 16/22/32 三档尺寸，负载变化时发 `NewIcon` 信号通知宿主重绘；悬浮提示实时显示 CPU / 内存占用；单击激活并置前主窗口。可经「选项 → 系统托盘图标」开关。
-- **默认页面**：「选项」菜单可设置启动时的默认页面（进程 / 性能 / 传感器 / 服务 / 用户 / 历史），写入 `startup_page` 持久化。
+- **默认页面**：「选项」菜单可设置启动时的默认页面（进程 / 性能 / 服务 / 用户 / 历史），写入 `startup_page` 持久化。
 - **热键**：`Ctrl+Shift+Esc` 全局唤出主程序（对齐 Win10；未运行时启动、已运行时置前），经 UKUI 自定义快捷键（dconf `/org/ukui/desktop/keybindings/`）注册；`Super+V`（Win+V）呼出剪贴板历史面板，由剪贴板采集线程以 `grab_key` 注册（含大小写/数字/滚动锁 8 组合，`clipboard_history` 默认 `true` 即占有热键）。
 - **诊断子命令**：`win10taskmon diagnose` 只读输出 CPU 身份、内核配置、传感器清单、lockdown/MSR 状态。
 
@@ -62,7 +62,7 @@ notify_enabled = true        # 桌面通知（notify-send）
 show_kernel_time = true      # CPU 页显示内核时间
 per_core = true              # CPU 页每核视图（每核温度标注在瓦片右上角）
 proc_tree = false            # 进程页树形显示（默认关闭）
-startup_page = processes     # 启动默认页面：processes/performance/sensors/services/users/history
+startup_page = processes     # 启动默认页面：processes/performance/services/users/history
 show_cpu_temp = false        # CPU 温度显示（温度曲线 + 每核温度标注，右键菜单同开关）
 taskbar_panel = false        # 任务栏信息展示面板（override_redirect，不占窗口列表）
 tray_icon = true             # 系统托盘图标（SNI 方形液位动态填充）
@@ -78,7 +78,7 @@ clipboard_exclude_apps =     # 不采集的 WM_CLASS 列表（逗号分隔）
 - **CPU 每核时间**：`/proc/stat`（procfs crate）。差分算法：用户 = Δ(user+nice)/Δtotal；内核 = Δ(system+irq+softirq+steal)/Δtotal；iowait 计入空闲；guest 已含在 user/nice，不重复累加；Δtotal ≤ 0 跳过。聚合行本身即全机口径（100% = 全部逻辑核满载），与 Win10 一致。
 - **进程 CPU 口径**：自研轻量 `/proc/<pid>/stat` 单次解析（替代 sysinfo 的每进程多文件扫描，CPU 开销降一个数量级），进程 ΔCPU 时间 / 全机 Δtotal 得 Win10 全机口径（占满 1 核 = 100/N%，整机满载 = 100%），进程页/用户页/列头聚合共享同一口径。
 - **温度**：`/sys/class/hwmon/hwmonN/tempM_input`，毫摄氏度 ÷1000；若 hwmonN/ 下无属性，回退扫描其 `device` 符号链接指向的目录（兼容旧式驱动布局，如麒麟内核 zhaoxin_cputemp 3.0.0）。`/sys/class/thermal/thermal_zoneZ/temp` 同口径。恒定 `25000`/`27000` m°C 的 ACPI 热区视为固件占位假值，标记并排除告警。
-- **风扇**：`fanM_input`，RPM 原始值。**电压**：`inM_input`，毫伏 ÷1000。**功率**：`powerM_input`，微瓦 ÷10⁶。**电流**：`currM_input`，毫安 ÷1000。**能量**：`energyM_input`，微焦 ÷10⁶。
+- **风扇/电压/功率/电流/能量（采集器口径，界面仅呈现 CPU 温度）**：`fanM_input` RPM 原始值；`inM_input` 毫伏 ÷1000；`powerM_input` 微瓦 ÷10⁶；`currM_input` 毫安 ÷1000；`energyM_input` 微焦 ÷10⁶。
 - **内存**：`/proc/meminfo`（已用 = MemTotal − MemAvailable，Win10 口径）。
 - **磁盘**：`/proc/diskstats`（仅物理盘 sd*/vd*/nvme*/hd*/mmcblk*，扇区 ×512）。
 - **网络**：`/proc/net/dev`（排除 lo）。
@@ -90,7 +90,7 @@ clipboard_exclude_apps =     # 不采集的 WM_CLASS 列表（逗号分隔）
 2. **CPU 温度正确来源**：兆芯专用驱动 `zhaoxin_cputemp`（`CONFIG_SENSORS_ZHAOXIN_CPUTEMP`，未进主线，见 openEuler PR #9110）。**本机（银河麒麟桌面 V10 教育版，内核 5.4.18-125-generic）已确认编入为模块且已加载**：`/sys/class/hwmon/hwmon0..7` 共 8 个 `zhaoxin_cputemp` 实例；注意该驱动（v3.0.0）把 tempN_input 等属性挂在平台设备目录 `/sys/devices/platform/zhaoxin_cputemp.0/`（非标准 hwmon 布局，libsensors 显示为 isa 适配器），本程序已自动兼容该布局，每核温度实测 46–72 °C（crit=120 °C）。
    驱动读私有 MSR `0x1423`，换算 `EAX[23:0] × 1000` m°C（**直接摄氏温度值**，非 Intel `0x19C` 的 TjMax 差值）；crit/max MSR 为 `0x175b`/`0x175a`（model 0x6b/0x7b）或 `0x1416`/`0x1415`。
 3. **ACPI 兜底**：`thermal_zone` 毫摄氏度，须防 `25000`/`27000` 固件占位假值；`CONFIG_THERMAL_HWMON` 生效时会桥接为 hwmon 项被自动读取。
-4. **风扇/电压：软件已实现、本机无数据源（适配边界）**：采集与传感器页已完整支持 `fanM_input`（RPM）与 `inM_input`（V），但数据是否出现完全取决于主板 Super-I/O 驱动是否向 sysfs 导出。`zhaoxin_cputemp` **本身不提供**风扇/电压；唯一来源是主板 Super-I/O（`nct6775`/`it87`，内核 5.4 主线内置），须 **root 手动执行 `sensors-detect`** 加载发行版已签名模块后才会出现在 sysfs。当前开发/验证环境的 `/sys/class/hwmon` 无此类节点（`win10taskmon diagnose` 实测为空），目标平台在未加载 Super-I/O 驱动前亦仅显示温度；因此风扇/电压在缺少主板 Super-I/O 驱动时无法呈现，属硬件/驱动前提而非应用缺陷。猜错驱动存在风扇控制风险，勿盲目加载。
+4. **风扇/电压：采集器已实现、本机无数据源（适配边界）**：采集层支持 `fanM_input`（RPM）与 `inM_input`（V），但界面未接入（传感器页已取消）；即便驱动导出，数据是否出现仍取决于主板 Super-I/O 驱动是否向 sysfs 导出。`zhaoxin_cputemp` **本身不提供**风扇/电压；唯一来源是主板 Super-I/O（`nct6775`/`it87`，内核 5.4 主线内置），须 **root 手动执行 `sensors-detect`** 加载发行版已签名模块后才会出现在 sysfs。当前开发/验证环境的 `/sys/class/hwmon` 无此类节点（`win10taskmon diagnose` 实测为空），目标平台在未加载 Super-I/O 驱动前亦仅显示温度；因此风扇/电压在缺少主板 Super-I/O 驱动时无法呈现，属硬件/驱动前提而非应用缺陷。猜错驱动存在风扇控制风险，勿盲目加载。
 5. **MSR 直读仅用于排障**：`modprobe msr && rdmsr -p 0 0x1423`，用完 `rmmod msr`。Secure Boot + lockdown 开启时 `/dev/cpu/*/msr` 被阻断。
 
 ## 合规与安全红线
@@ -149,7 +149,7 @@ src/
     ├── graph.rs       深色时序图 canvas 组件（大图/缩略图两态）
     ├── perf.rs        性能页（资源栏 + 详情 + 温度叠加曲线）
     ├── process.rs     进程页（分组 + 热力图）
-    ├── sensors.rs     传感器页（资源栏 + 详情）
+    ├── sensors.rs     传感器页（已停用，代码保留、未接入页签）
     ├── services.rs    服务页
     ├── users.rs       用户页
     └── history_page.rs 历史页
