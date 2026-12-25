@@ -318,4 +318,49 @@ mod tests {
         assert!(text.contains("high_temp_threshold = 85"));
         assert!(text.contains("per_core = false"));
     }
+
+    #[test]
+    fn test_user_facing_defaults() {
+        // 2026-12-25 用户确认的默认口径：
+        // - 剪贴板历史默认启用（Win+V 即时可用）
+        // - CPU 温度默认不叠加显示（每核温度默认也不开）
+        // - 托盘图标默认开启
+        let cfg = Config::default();
+        assert!(cfg.clipboard_history, "剪贴板历史应默认启用");
+        assert!(!cfg.show_cpu_temp, "温度叠加应默认关闭");
+        assert!(cfg.tray_icon, "托盘图标应默认开启");
+        assert_eq!(cfg.startup_page, "processes", "默认启动页为进程页");
+        assert_eq!(cfg.sample_interval_ms, 1000);
+        assert_eq!(cfg.window_points, 60);
+    }
+
+    #[test]
+    fn test_startup_page_serialized_and_parsed() {
+        // startup_page 必须可持久化，且 load() 能读回
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _g = LOCK.lock().unwrap();
+        let cfg = Config {
+            startup_page: "performance".to_string(),
+            ..Config::default()
+        };
+        let text = cfg.to_text();
+        assert!(
+            text.lines().any(|l| l.trim() == "startup_page = performance"),
+            "序列化应含 startup_page = performance：\n{text}"
+        );
+
+        // 经临时 HOME 走真实 load() 路径验证解析
+        let home = std::env::temp_dir().join(format!("w10tm-cfg-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let conf_dir = home.join(".config/win10taskmon");
+        std::fs::create_dir_all(&conf_dir).unwrap();
+        std::fs::write(conf_dir.join("win10taskmon.conf"), &text).unwrap();
+        let orig_home = std::env::var("HOME").unwrap_or_default();
+        std::env::set_var("HOME", &home);
+        let parsed = Config::load();
+        std::env::set_var("HOME", orig_home);
+        let _ = std::fs::remove_dir_all(&home);
+        assert_eq!(parsed.startup_page, "performance");
+        assert!(parsed.clipboard_history, "未写出的字段回退默认值");
+    }
 }

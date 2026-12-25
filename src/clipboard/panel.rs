@@ -15,7 +15,7 @@ use super::{ClipEntry, ClipKind};
 use crate::taskbar::panel::{load_cjk_font, set_taskbar_hidden, PANEL_FONT};
 use iced::futures::SinkExt;
 use iced::keyboard::{self, key::Named, Key};
-use iced::widget::{button, column, container, row, scrollable, text, text_input, Space};
+use iced::widget::{button, column, container, row, scrollable, text, text_input, Button, Space};
 use iced::{color, window, Element, Length, Subscription, Task, Theme};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -182,6 +182,13 @@ impl ClipPanel {
         Task::none()
     }
 
+    /// 标题行按钮统一 Win10 幽灵样式（默认样式为 iced 蓝底，与主题不符）
+    fn header_button(inner: Element<'_, Message>) -> Button<'_, Message> {
+        button(inner)
+            .padding([4, 8])
+            .style(ghost_button_style)
+    }
+
     fn view(&self) -> Element<'_, Message> {
         let pinned_count = self.entries.iter().filter(|e| e.pinned).count();
         let mut root = column![].spacing(0);
@@ -191,15 +198,19 @@ impl ClipPanel {
         let header = row![
             text("剪贴板").size(14).font(PANEL_FONT).color(color!(0x1a1a1a)),
             hspace(),
-            button(text("全部清除").size(12).font(PANEL_FONT).color(color!(0x353535)))
-                .padding([4, 8])
-                .on_press(Message::ClearAll),
-            button(text(gear_label).size(11).font(PANEL_FONT).color(color!(0x555555)))
-                .padding([4, 8])
-                .on_press(Message::StyleSwitch),
-            button(text("✕").size(12).font(PANEL_FONT).color(color!(0x353535)))
-                .padding([4, 10])
-                .on_press(Message::Exit),
+            Self::header_button(
+                text("全部清除").size(12).font(PANEL_FONT).color(color!(0x353535)).into(),
+            )
+            .on_press(Message::ClearAll),
+            Self::header_button(
+                text(gear_label).size(11).font(PANEL_FONT).color(color!(0x555555)).into(),
+            )
+            .on_press(Message::StyleSwitch),
+            Self::header_button(
+                text("✕").size(12).font(PANEL_FONT).color(color!(0x353535)).into(),
+            )
+            .padding([4, 10])
+            .on_press(Message::Exit),
         ]
         .spacing(6);
         root = root.push(header);
@@ -426,9 +437,11 @@ fn native_row(e: &ClipEntry) -> Element<'static, Message> {
     let actions = row![
         button(text(pin_label).size(10).font(PANEL_FONT).color(pin_color))
             .padding([3, 6])
+            .style(ghost_button_style)
             .on_press(Message::PinToggled(id.clone())),
         button(text("✕").size(10).font(PANEL_FONT).color(color!(0x767676)))
             .padding([3, 6])
+            .style(ghost_button_style)
             .on_press(Message::Delete(id.clone())),
     ]
     .spacing(2);
@@ -464,10 +477,12 @@ fn enhanced_card(e: &ClipEntry) -> Element<'static, Message> {
             color!(0xa0a0a0)
         }))
         .padding(2)
+        .style(ghost_button_style)
         .on_press(Message::PinToggled(id.clone())),
         hspace(),
         button(text("✕").size(11).color(color!(0xa0a0a0)))
             .padding(2)
+            .style(ghost_button_style)
             .on_press(Message::Delete(id.clone())),
     ]
     .width(Length::Fill);
@@ -503,6 +518,25 @@ fn enhanced_card(e: &ClipEntry) -> Element<'static, Message> {
         ..Default::default()
     })
     .into()
+}
+
+/// Win10 幽灵按钮样式：常态透明无边框，悬停浅灰、按下更深。
+/// 统一头部与条目操作按钮（默认样式是 iced 蓝底，与 Win10 浅色主题不符）
+fn ghost_button_style(_theme: &Theme, status: button::Status) -> button::Style {
+    let background = match status {
+        button::Status::Hovered => Some(color!(0xe9e9e9).into()),
+        button::Status::Pressed => Some(color!(0xdcdcdc).into()),
+        _ => None,
+    };
+    button::Style {
+        background,
+        border: iced::Border {
+            color: iced::Color::TRANSPARENT,
+            width: 0.0,
+            radius: 2.0.into(),
+        },
+        ..Default::default()
+    }
 }
 
 fn fmt_size(n: u64) -> String {

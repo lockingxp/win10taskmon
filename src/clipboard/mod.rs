@@ -462,6 +462,27 @@ mod tests {
 
     static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    // ---- keycode_of_index 回归（Super+V 热键失效根因）----
+
+    #[test]
+    fn test_keycode_of_index_standard_v() {        // 本机实测：min=8，per_keycode=7，'v' 在扁平索引 331 → 键码 55。
+        // 旧写法 (i as u8)/per 在 i=331 时截断为 75/7=10 → 错误键码 18
+        assert_eq!(
+            crate::clipboard::monitor::keycode_of_index(8, 331, 7),
+            55,
+            "索引 331 必须算出键码 55（'v'），不得因 u8 截断变成 18"
+        );
+    }
+
+    #[test]
+    fn test_keycode_of_index_basic_and_zero_per() {
+        assert_eq!(crate::clipboard::monitor::keycode_of_index(8, 0, 7), 8);
+        assert_eq!(crate::clipboard::monitor::keycode_of_index(8, 7, 7), 9);
+        assert_eq!(crate::clipboard::monitor::keycode_of_index(8, 14, 7), 10);
+        // per_keycode=0 防除零（按 per=1 处理，不 panic）
+        assert_eq!(crate::clipboard::monitor::keycode_of_index(8, 100, 0), 108);
+    }
+
     fn fresh_dir(tag: &str) -> PathBuf {
         // env 是进程级全局，并行测试会互相干扰 → 整个测试生命周期持锁
         let d = std::env::temp_dir().join(format!(
@@ -600,5 +621,42 @@ mod tests {
         let ok_img = vec![0u8; MAX_IMAGE_BYTES];
         assert!(save_entry(ClipKind::Image, &ok_img, &mut entries));
         assert_eq!(entries.len(), 1);
+    }
+
+    #[test]
+    fn test_blob_roundtrip_and_missing() {
+        let _g = TEST_LOCK.lock().unwrap();
+        fresh_dir("blob");
+        let mut entries = Vec::new();
+        let data = "剪贴板内容-中文与emoji🦀".as_bytes();
+        assert!(save_entry(ClipKind::Text, data, &mut entries));
+        let id = entries[0].id.clone();
+        // blob 可按 id 读回且字节一致（粘回口径）
+        assert_eq!(read_blob(&id).as_deref(), Some(data));
+        // 不存在的 id → None
+        assert_eq!(read_blob("0000000000000000"), None);
+    }
+
+    #[test]
+    fn test_clear_unpinned_keeps_pinned_and_blobs() {
+        let _g = TEST_LOCK.lock().unwrap();
+        fresh_dir("clear");
+        let mut entries = Vec::new();
+        save_entry(ClipKind::Text, b"keep-me", &mut entries);
+        save_entry(ClipKind::Text, b"drop-a", &mut entries);
+        save_entry(ClipKind::Text, b"drop-b", &mut entries);
+        assert_eq!(entries.len(), 3);
+        // 顺序为最新在前：[drop-b, drop-a, keep-me]；固定 drop-b，
+        // 清空后应只剩它，且其 blob 保留、被清者 blob 删除
+        toggle_pinned(&entries[0].id);
+        let pinned_id = entries[0].id.clone();
+        let dropped_id = entries[1].id.clone();
+        clear_unpinned();
+        let after = load_entries();
+        assert_eq!(after.len(), 1, "清空后只留固定条目");
+        assert_eq!(after[0].id, pinned_id);
+        assert!(after[0].pinned);
+        assert!(read_blob(&pinned_id).is_some());
+        assert!(read_blob(&dropped_id).is_none(), "被清条目的 blob 应删除");
     }
 }
