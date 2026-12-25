@@ -32,6 +32,7 @@ pub fn start() {
     if MONITOR_RUNNING.swap(true, Ordering::SeqCst) {
         return;
     }
+    super::apply_startup_policy();
     MONITOR_STOP.store(false, Ordering::SeqCst);
     std::thread::Builder::new()
         .name("clipboard-monitor".into())
@@ -207,18 +208,20 @@ fn run() {
         return;
     }
 
-    // Super+V 热键（大小写/数字/滚动锁 8 组合全 grab，避免被锁键拦截）；
+    // 全局热键（默认 Super+V，可由 clipboard_hotkey 配置；大小写/数字/滚动锁 8 组合全 grab）；
     // ModMask 为 x11rb 新式 bitmask 包装，支持与 u16 的 | 运算。
     // grab 冲突（如 UKUI 自带剪贴板先占）是异步 X 错误，必须 check 才能
     // 观测到；失败时打日志便于排查"热键无响应"
-    let keycode_v = find_keycode(&conn, root, 'v');
+    let hotkey_text = crate::config::Config::load().clipboard_hotkey;
+    let (hotkey_mod, hotkey_char) = parse_hotkey(&hotkey_text).unwrap_or((0x40, 'v'));
+    let keycode_v = find_keycode(&conn, root, hotkey_char);
     match keycode_v {
         Some(kc) => {
             let mut grabbed = 0usize;
             for &lock in &[0u16, 0x02] {
                 for &num in &[0u16, 0x10] {
                     for &scroll in &[0u16, 0x80] {
-                        let mask = ModMask::M4 | lock | num | scroll;
+                        let mask = ModMask::from(hotkey_mod) | lock | num | scroll;
                         let cookie =
                             conn.grab_key(false, root, mask, kc, GrabMode::ASYNC, GrabMode::ASYNC);
                         let _ = conn.flush();
@@ -229,7 +232,7 @@ fn run() {
                         match res {
                             Ok(()) => grabbed += 1,
                             Err(err) => eprintln!(
-                                "[clipboard] Super+V grab {:#06x} 失败: {err}（可能被其他客户端占用）",
+                                "[clipboard] {hotkey_text} grab {:#06x} 失败: {err}（可能被其他客户端占用）",
                                 u16::from(mask)
                             ),
                         }
@@ -237,10 +240,10 @@ fn run() {
                 }
             }
             if grabbed == 0 {
-                eprintln!("[clipboard] Super+V 全部 grab 失败，热键不可用");
+                eprintln!("[clipboard] {hotkey_text} 全部 grab 失败，热键不可用");
             }
         }
-        None => eprintln!("[clipboard] 未找到 V 键码，Super+V 热键不可用"),
+        None => eprintln!("[clipboard] 未找到 {hotkey_char} 键码，{hotkey_text} 热键不可用"),
     }
     let _ = conn.flush();
 
@@ -261,9 +264,9 @@ fn run() {
             match conn.poll_for_event() {
                 Ok(Some(ev)) => match ev {
                     Event::KeyPress(ev) => {
-                        // Mod4 (Super) = 0x40；锁键组合已在 state 中出现
+                        // 修饰键组合已在 state 中出现（锁键组合不影响判定）
                         if Some(ev.detail) == keycode_v
-                            && (u16::from(ev.state) & 0x40) == 0x40
+                            && (u16::from(ev.state) & hotkey_mod) == hotkey_mod
                         {
                             toggle_panel();
                         }
@@ -407,6 +410,33 @@ fn run() {
         std::thread::sleep(Duration::from_millis(POLL_MS));
     }
     // 释放热键 grab 由连接关闭自动完成
+}
+
+/// 解析热键字符串（如 "Super+V" / "Ctrl+Shift+V"）→ (X11 修饰键掩码, 主键字符)
+/// 修饰键口径：Shift=0x01、Ctrl=0x04、Alt=0x08、Super=0x40
+pub fn parse_hotkey(s: &str) -> Option<(u16, char)> {
+    let mut mask = 0u16;
+    let mut key = None;
+    for part in s.split('+') {
+        match part.trim().to_ascii_lowercase().as_str() {
+            "super" | "meta" | "win" | "mod4" => mask |= 0x40,
+            "ctrl" | "control" | "ctl" => mask |= 0x04,
+            "alt" | "mod1" => mask |= 0x08,
+            "shift" => mask |= 0x01,
+            other => {
+                let mut chs = other.chars();
+                let c = chs.next()?;
+                if chs.next().is_some() || !c.is_ascii_alphanumeric() {
+                    return None;
+                }
+                key = Some(c.to_ascii_lowercase());
+            }
+        }
+    }
+    if mask == 0 {
+        return None;
+    }
+    Some((mask, key?))
 }
 
 /// 查 keysym 对应的 keycode（'v' = 0x0076）
@@ -694,3 +724,19 @@ fn read_paste_cmd() -> Option<(String, ClipKind)> {
     Some((id, kind))
 }
 
+
+#[cfg(test)]
+mod hotkey_tests {
+    use super::parse_hotkey;
+
+    #[test]
+    fn test_parse_hotkey_variants() {
+        assert_eq!(parse_hotkey("Super+V"), Some((0x40, 'v')));
+        assert_eq!(parse_hotkey("Ctrl+Shift+V"), Some((0x05, 'v')));
+        assert_eq!(parse_hotkey("alt + a"), Some((0x08, 'a')));
+        assert_eq!(parse_hotkey("Meta+3"), Some((0x40, '3')));
+        assert_eq!(parse_hotkey("V"), None, "缺少修饰键");
+        assert_eq!(parse_hotkey("Super+"), None, "缺少主键");
+        assert_eq!(parse_hotkey("Super+Enter"), None, "非单字符主键");
+    }
+}

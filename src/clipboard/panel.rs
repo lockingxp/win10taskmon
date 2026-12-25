@@ -15,13 +15,98 @@ use super::{ClipEntry, ClipKind};
 use crate::taskbar::panel::{load_cjk_font, set_taskbar_hidden, PANEL_FONT};
 use iced::futures::SinkExt;
 use iced::keyboard::{self, key::Named, Key};
-use iced::widget::{button, column, container, row, scrollable, text, text_input, Button, Space};
-use iced::{color, window, Element, Length, Subscription, Task, Theme};
+use iced::widget::{button, column, container, row, scrollable, svg, text, text_input, Button, Space};
+use iced::{color, font, window, Element, Length, Subscription, Task, Theme};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{ConnectionExt, KeyButMask};
 use std::time::Duration;
+
+/// 与 Python 版一致的 CJK 粗体（标题/空状态标题）
+const PANEL_FONT_BOLD: iced::Font = iced::Font {
+    weight: font::Weight::Bold,
+    ..PANEL_FONT
+};
+
+// ---------------- Win10 Segoe MDL2 风格线性 SVG 图标（零外部素材，与 winv-clipboard 同源） ----------------
+const SVG_PIN: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+<path d="M5.5 2 L10.5 2 L10 6 L12 8 L11.2 9 L8.6 8.4 L8.4 13.5 L7.6 13.5 L7.4 8.4 L4.8 9 L4 8 L6 6 Z"
+ fill="none" stroke="{color}" stroke-width="1.2" stroke-linejoin="round"/></svg>"#;
+const SVG_PIN_FILLED: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+<path d="M5.5 2 L10.5 2 L10 6 L12 8 L11.2 9 L8.6 8.4 L8.4 13.5 L7.6 13.5 L7.4 8.4 L4.8 9 L4 8 L6 6 Z"
+ fill="{color}" stroke="{color}" stroke-width="1.0" stroke-linejoin="round"/></svg>"#;
+const SVG_CLOSE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+<path d="M4 4 L12 12 M12 4 L4 12" stroke="{color}" stroke-width="1.5" stroke-linecap="round"/></svg>"#;
+const SVG_GEAR: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24">
+<path fill="{color}" fill-rule="evenodd" d="M19.43 12.98c.04-.32.07-.65.07-.98s-.03-.66-.08-.98l2.11-1.65c.19-.15.24-.42.12-.64l-2-3.46c-.12-.22-.37-.31-.6-.22l-2.49 1c-.52-.4-1.07-.73-1.68-.98l-.38-2.65C14.46 2.18 14.25 2 14 2h-4c-.25 0-.46.18-.5.42l-.38 2.65c-.61.25-1.17.59-1.68.98l-2.49-1c-.23-.09-.48 0-.6.22l-2 3.46c-.13.22-.07.49.12.64l2.11 1.65c-.05.32-.08.66-.08.98s.03.66.08.98l-2.11 1.65c-.19.15-.24.42-.12.64l2 3.46c.12.22.37.31.6.22l2.49-1c.52.4 1.07.73 1.68.98l.38 2.65c.05.24.26.42.5.42h4c.25 0 .46-.18.5-.42l.38-2.65c.61-.25 1.17-.58 1.68-.98l2.49 1c.23.09.48 0 .6-.22l2-3.46c.12-.22.07-.49-.12-.64l-2.1-1.65zM12 15.5c-1.93 0-3.5-1.57-3.5-3.5s1.57-3.5 3.5-3.5 3.5 1.57 3.5 3.5-1.57 3.5-3.5 3.5z"/></svg>"#;
+const SVG_CLIPBOARD: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+<rect x="5" y="5" width="22" height="24" rx="2.5" fill="{bg}" stroke="{fg}" stroke-width="1.8"/>
+<rect x="11" y="3" width="10" height="5" rx="1.5" fill="{bg}" stroke="{fg}" stroke-width="1.8"/>
+<path d="M10 14 L22 14 M10 19 L22 19 M10 24 L17 24" stroke="{fg}" stroke-width="1.6" stroke-linecap="round"/></svg>"#;
+const SVG_FILE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
+<path d="M5 2.5 L14 2.5 L19 7.5 L19 21.5 L5 21.5 Z" fill="#eef5fc" stroke="#4a86c8" stroke-width="1.3" stroke-linejoin="round"/>
+<path d="M14 2.5 L14 7.5 L19 7.5" fill="none" stroke="#4a86c8" stroke-width="1.3"/></svg>"##;
+
+fn svg_icon(template: &str, size: f32, color_hex: &str) -> Element<'static, Message> {
+    let data = template.replace("{color}", color_hex);
+    svg(svg::Handle::from_memory(data.into_bytes()))
+        .width(size)
+        .height(size)
+        .into()
+}
+
+/// 透明图标按钮：hover #e6f2fc，固定项图钉常亮 #cce8ff（原版 .icon-btn / .card-btn）
+fn icon_button(
+    icon: Element<'static, Message>,
+    size: (f32, f32),
+    msg: Message,
+    pinned: bool,
+) -> Button<'static, Message> {
+    button(icon)
+        .width(size.0)
+        .height(size.1)
+        .padding(1)
+        .style(move |_, status| {
+            let bg = if pinned {
+                color!(0xcce8ff)
+            } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+                color!(0xe6f2fc)
+            } else {
+                iced::Color::TRANSPARENT
+            };
+            button::Style {
+                background: Some(bg.into()),
+                border: iced::Border {
+                    color: iced::Color::TRANSPARENT,
+                    width: 0.0,
+                    radius: 3.0.into(),
+                },
+                ..Default::default()
+            }
+        })
+        .on_press(msg)
+}
+
+/// 链接文字按钮（原版 .link-btn：#0078d7、hover #e6f2fc）
+fn link_button(label: &'static str, size: f32, msg: Message) -> Button<'static, Message> {
+    button(text(label).size(size).font(PANEL_FONT).color(color!(0x0078d7)))
+        .padding([4, 8])
+        .style(|_, status| button::Style {
+            background: if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+                Some(color!(0xe6f2fc).into())
+            } else {
+                None
+            },
+            border: iced::Border {
+                color: iced::Color::TRANSPARENT,
+                width: 0.0,
+                radius: 3.0.into(),
+            },
+            ..Default::default()
+        })
+        .on_press(msg)
+}
 
 /// 精简版窗口尺寸（Win10 原生口径）
 const NATIVE_W: f32 = 380.0;
@@ -107,23 +192,25 @@ fn save_style(style: &str) {
 
 // ---------------- iced 应用 ----------------
 
-/// 页签：全部 / 文本 / 图片 / 固定（增强版专用）
+/// 页签：全部 / 文本 / 图片 / 文件 / 链接（增强版专用，与原版 TABS 一致）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
     All,
     Text,
     Image,
-    Pinned,
+    File,
+    Link,
 }
 
 impl Tab {
-    const ALL: [Tab; 4] = [Tab::All, Tab::Text, Tab::Image, Tab::Pinned];
+    const ALL: [Tab; 5] = [Tab::All, Tab::Text, Tab::Image, Tab::File, Tab::Link];
     fn label(self) -> &'static str {
         match self {
             Tab::All => "全部",
             Tab::Text => "文本",
             Tab::Image => "图片",
-            Tab::Pinned => "固定",
+            Tab::File => "文件",
+            Tab::Link => "链接",
         }
     }
 }
@@ -134,6 +221,7 @@ enum Message {
     Tick,
     SearchChanged(String),
     TabSelected(Tab),
+    PinFilterToggled,
     /// 点击条目 → 粘回并退出
     Paste(String, ClipKind),
     PinToggled(String),
@@ -144,11 +232,35 @@ enum Message {
     /// 进入/返回剪贴板设置视图
     SettingsOpen,
     SettingsClose,
-    /// 设置项：剪贴板历史开关 / 隐私模式 / 排除应用
-    HistoryToggled(bool),
-    PrivacyToggled(bool),
+    /// 设置项：对齐 Python SettingsWindow 全部可写项
     ExcludeAppsChanged(String),
+    HotkeyChanged(String),
+    MaxItemsChanged(String),
+    HistoryPolicySelected(HistoryPolicy),
+    ClearOnRebootToggled(bool),
+    AutoClearMinutesChanged(String),
+    AutostartToggled(bool),
     Exit,
+}
+
+/// 历史记录策略（三选一互斥，对齐 Python 设置窗口）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HistoryPolicy {
+    Persist,
+    Memory,
+    Privacy,
+}
+
+impl HistoryPolicy {
+    fn from_cfg(cfg: &crate::config::Config) -> Self {
+        if cfg.clipboard_privacy {
+            Self::Privacy
+        } else if cfg.clipboard_persist {
+            Self::Persist
+        } else {
+            Self::Memory
+        }
+    }
 }
 
 fn hspace() -> Space {
@@ -159,6 +271,8 @@ struct ClipPanel {
     entries: Vec<ClipEntry>,
     filter: String,
     tab: Tab,
+    /// 仅显示已固定条目（增强版独立图钉筛选按钮）
+    pin_only: bool,
     enhanced: bool,
     /// 是否处于设置视图
     settings: bool,
@@ -172,6 +286,7 @@ impl ClipPanel {
             entries: super::load_entries(),
             filter: String::new(),
             tab: Tab::All,
+            pin_only: false,
             enhanced: load_style() == "enhanced",
             settings: false,
             cfg: crate::config::Config::load(),
@@ -186,8 +301,10 @@ impl ClipPanel {
                 Tab::All => true,
                 Tab::Text => e.kind == ClipKind::Text,
                 Tab::Image => e.kind == ClipKind::Image,
-                Tab::Pinned => e.pinned,
+                Tab::File => e.kind == ClipKind::File,
+                Tab::Link => e.kind == ClipKind::Link,
             })
+            .filter(|e| !self.pin_only || e.pinned)
             .filter(|e| {
                 f.is_empty()
                     || e.preview.to_lowercase().contains(&f)
@@ -202,7 +319,11 @@ impl ClipPanel {
                 self.entries = super::load_entries();
             }
             Message::SearchChanged(v) => self.filter = v,
-            Message::TabSelected(t) => self.tab = t,
+            Message::TabSelected(t) => {
+                self.tab = t;
+                self.pin_only = false;
+            }
+            Message::PinFilterToggled => self.pin_only = !self.pin_only,
             Message::Paste(id, kind) => {
                 // 通知 monitor 接管 CLIPBOARD → Ctrl+V；面板退出让出焦点
                 let cmd = format!("{{\"id\":\"{}\",\"kind\":\"{}\"}}", id, kind.as_str());
@@ -225,59 +346,103 @@ impl ClipPanel {
                 self.settings = true;
             }
             Message::SettingsClose => self.settings = false,
-            Message::HistoryToggled(v) => {
-                self.cfg.clipboard_history = v;
-                self.cfg.save();
-            }
-            Message::PrivacyToggled(v) => {
-                self.cfg.clipboard_privacy = v;
-                self.cfg.save();
-            }
             Message::ExcludeAppsChanged(v) => {
                 self.cfg.clipboard_exclude_apps = v;
                 self.cfg.save();
+            }
+            Message::HotkeyChanged(v) => {
+                self.cfg.clipboard_hotkey = v;
+                self.cfg.save();
+            }
+            Message::MaxItemsChanged(v) => {
+                if let Ok(n) = v.parse::<u32>() {
+                    self.cfg.clipboard_max_items = n.clamp(1, 500);
+                    self.cfg.save();
+                }
+            }
+            Message::HistoryPolicySelected(policy) => {
+                match policy {
+                    HistoryPolicy::Persist => {
+                        self.cfg.clipboard_privacy = false;
+                        self.cfg.clipboard_persist = true;
+                    }
+                    HistoryPolicy::Memory => {
+                        self.cfg.clipboard_privacy = false;
+                        self.cfg.clipboard_persist = false;
+                    }
+                    HistoryPolicy::Privacy => {
+                        self.cfg.clipboard_privacy = true;
+                        self.cfg.clipboard_persist = false;
+                    }
+                }
+                self.cfg.save();
+            }
+            Message::ClearOnRebootToggled(v) => {
+                self.cfg.clipboard_clear_on_reboot = v;
+                self.cfg.save();
+            }
+            Message::AutoClearMinutesChanged(v) => {
+                if let Ok(n) = v.parse::<u32>() {
+                    self.cfg.clipboard_auto_clear_minutes = n.min(1440);
+                    self.cfg.save();
+                }
+            }
+            Message::AutostartToggled(v) => {
+                self.cfg.clipboard_autostart = v;
+                self.cfg.save();
+                set_autostart(v);
             }
             Message::Exit => std::process::exit(0),
         }
         Task::none()
     }
 
-    /// 标题行按钮统一 Win10 幽灵样式（默认样式为 iced 蓝底，与主题不符）
-    fn header_button(inner: Element<'_, Message>) -> Button<'_, Message> {
-        button(inner)
-            .padding([4, 8])
-            .style(ghost_button_style)
-    }
-
     fn view(&self) -> Element<'_, Message> {
         let pinned_count = self.entries.iter().filter(|e| e.pinned).count();
         let mut root = column![].spacing(0);
 
-        // 标题行（两样式共用）：剪贴板 | 全部清除 | 样式切换 | 设置 | 关闭
-        let gear_label = if self.enhanced { "精简样式" } else { "增强样式" };
-        let header = row![
-            text("剪贴板").size(14).font(PANEL_FONT).color(color!(0x1a1a1a)),
+        // 标题行（对齐 Python .header：白底 + 1px #ededed 底线，margin 16/12/10/10）
+        let mut header = row![
+            text("剪贴板").size(15).font(PANEL_FONT_BOLD).color(color!(0x1a1a1a)),
             hspace(),
-            Self::header_button(
-                text("全部清除").size(12).font(PANEL_FONT).color(color!(0x353535)).into(),
-            )
-            .on_press(Message::ClearAll),
-            Self::header_button(
-                text(gear_label).size(11).font(PANEL_FONT).color(color!(0x555555)).into(),
-            )
-            .on_press(Message::StyleSwitch),
-            Self::header_button(
-                text("⚙ 设置").size(11).font(PANEL_FONT).color(color!(0x555555)).into(),
-            )
-            .on_press(Message::SettingsOpen),
-            Self::header_button(
-                text("✕").size(12).font(PANEL_FONT).color(color!(0x353535)).into(),
-            )
-            .padding([4, 10])
-            .on_press(Message::Exit),
+            link_button("全部清除", 12.0, Message::ClearAll),
         ]
         .spacing(6);
-        root = root.push(header);
+        if self.enhanced {
+            header = header.push(icon_button(
+                svg_icon(
+                    if self.pin_only { SVG_PIN_FILLED } else { SVG_PIN },
+                    15.0,
+                    if self.pin_only { "#0078d7" } else { "#767676" },
+                ),
+                (24.0, 24.0),
+                Message::PinFilterToggled,
+                false,
+            ));
+        }
+        header = header.push(icon_button(
+            svg_icon(SVG_GEAR, 15.0, "#4a4a4a"),
+            (24.0, 24.0),
+            Message::SettingsOpen,
+            false,
+        ));
+        root = root.push(
+            container(header)
+                .padding(iced::Padding { top: 10.0, right: 12.0, bottom: 10.0, left: 16.0 })
+                .width(Length::Fill)
+                .style(|_| container::Style {
+                    background: Some(color!(0xffffff).into()),
+                    ..Default::default()
+                }),
+        );
+        // 仅底边 1px #ededed（Python .header border-bottom）
+        root = root.push(
+            container(Space::new().width(Length::Fill).height(1.0))
+                .style(|_| container::Style {
+                    background: Some(color!(0xededed).into()),
+                    ..Default::default()
+                }),
+        );
 
         if self.settings {
             root = root.push(self.settings_view());
@@ -286,6 +451,13 @@ impl ClipPanel {
             if self.enhanced {
                 root = root.push(self.enhanced_toolbar());
                 root = root.push(self.enhanced_content(&items));
+                root = root.push(
+                    container(Space::new().width(Length::Fill).height(1.0))
+                        .style(|_| container::Style {
+                            background: Some(color!(0xededed).into()),
+                            ..Default::default()
+                        }),
+                );
                 root = root.push(self.enhanced_statusbar(items.len(), pinned_count));
             } else {
                 root = root.push(self.native_content(&items));
@@ -293,46 +465,58 @@ impl ClipPanel {
         }
 
         container(root)
-            .padding(10)
             .width(Length::Fill)
             .height(Length::Fill)
             .style(|_| container::Style {
-                background: Some(color!(0xf9f9f9).into()),
+                background: Some(color!(0xffffff).into()),
+                border: iced::Border {
+                    color: color!(0xc6c6c6),
+                    width: 1.0,
+                    radius: 4.0.into(),
+                },
                 ..Default::default()
             })
             .into()
     }
 
-    /// 增强版页签栏：全部/文本/图片/固定 + 搜索框（原版 190px）
+    /// 增强版页签栏：全部/文本/图片/文件/链接 + 搜索框（原版 .toolbar / .tab / .search 口径）
     fn enhanced_toolbar(&self) -> Element<'_, Message> {
         let tabs: Element<'_, Message> = Tab::ALL
             .iter()
-            .fold(row![].spacing(4), |r, t| {
+            .fold(row![].spacing(2), |r, t| {
                 let selected = *t == self.tab;
-                r.push(
-                    button(text(t.label()).size(12).font(PANEL_FONT).color(if selected {
-                        color!(0x0078d7)
-                    } else {
-                        color!(0x444444)
-                    }))
-                    .padding([4, 12])
-                    .style(move |_, _| {
-                        let bg = if selected {
-                            color!(0xe8f0fe)
+                let label = text(t.label())
+                    .size(12)
+                    .font(if selected { PANEL_FONT_BOLD } else { PANEL_FONT })
+                    .color(if selected { color!(0x0078d7) } else { color!(0x4a4a4a) });
+                let under = container(Space::new().width(Length::Fill).height(2.0))
+                    .width(Length::Fill)
+                    .style(move |_| container::Style {
+                        background: Some(if selected {
+                            color!(0x0078d7)
                         } else {
-                            color!(0xefefef)
-                        };
-                        button::Style {
-                            background: Some(bg.into()),
+                            iced::Color::TRANSPARENT
+                        }.into()),
+                        ..Default::default()
+                    });
+                r.push(
+                    button(column![label, under].spacing(4).align_x(iced::alignment::Horizontal::Center))
+                        .width(52.0)
+                        .padding(iced::Padding { top: 6.0, right: 8.0, bottom: 0.0, left: 8.0 })
+                        .style(|_, status| button::Style {
+                            background: if matches!(status, button::Status::Hovered) {
+                                Some(color!(0xf4f4f4).into())
+                            } else {
+                                None
+                            },
                             border: iced::Border {
-                                color: if selected { color!(0x0078d7) } else { color!(0xd9d9d9) },
-                                width: 1.0,
-                                radius: 2.0.into(),
+                                color: iced::Color::TRANSPARENT,
+                                width: 0.0,
+                                radius: 0.0.into(),
                             },
                             ..Default::default()
-                        }
-                    })
-                    .on_press(Message::TabSelected(*t)),
+                        })
+                        .on_press(Message::TabSelected(*t)),
                 )
             })
             .into();
@@ -342,10 +526,26 @@ impl ClipPanel {
                 .size(12)
                 .font(PANEL_FONT)
                 .width(190.0)
-                .padding([5, 8])
+                .padding([3, 8])
+                .style(|_, status| {
+                    let focused = matches!(status, iced::widget::text_input::Status::Focused { .. });
+                    iced::widget::text_input::Style {
+                        background: iced::Background::Color(if focused { color!(0xffffff) } else { color!(0xf2f2f2) }),
+                        border: iced::Border {
+                            color: if focused { color!(0x0078d7) } else { iced::Color::TRANSPARENT },
+                            width: 1.0,
+                            radius: 3.0.into(),
+                        },
+                        icon: color!(0x767676),
+                        placeholder: color!(0x8a8a8a),
+                        value: color!(0x262626),
+                        selection: color!(0xcce8ff),
+                    }
+                })
                 .on_input(Message::SearchChanged),
         ]
-        .spacing(8)
+        .spacing(4)
+        .padding(iced::Padding { top: 6.0, right: 12.0, bottom: 6.0, left: 10.0 })
         .into()
     }
 
@@ -356,52 +556,74 @@ impl ClipPanel {
         }
         // iced 0.14 无 FlowBox/Wrap：手动每行 3 张定宽卡片（648/3≈198）
         let mut rows = column![].spacing(10);
-        for chunk in items.chunks(3) {
+        for (ri, chunk) in items.chunks(3).enumerate() {
             let mut r = row![].spacing(10);
-            for e in chunk {
-                r = r.push(enhanced_card(e));
+            for (ci, e) in chunk.iter().enumerate() {
+                r = r.push(enhanced_card(e, ri * 3 + ci));
             }
             rows = rows.push(r);
         }
-        scrollable(container(rows).width(Length::Fill).padding(4))
+        scrollable(container(rows).width(Length::Fill).padding(iced::Padding { top: 12.0, right: 14.0, bottom: 12.0, left: 14.0 }))
             .height(Length::Fill)
             .into()
     }
 
-    /// 增强版状态栏：左统计 + 右快捷键提示（原版 statusbar 口径）
+    /// 增强版状态栏：左统计（含隐私提示）+ 右快捷键提示（原版 .statusbar 口径）
     fn enhanced_statusbar(&self, total: usize, pinned: usize) -> Element<'_, Message> {
-        row![
+        let privacy = self.cfg.clipboard_privacy;
+        let mut left = row![
             text(format!("共 {total} 项 · 已固定 {pinned} 项"))
-                .size(11)
-                .font(PANEL_FONT)
-                .color(color!(0x767676)),
-            hspace(),
-            text("Esc 关闭")
-                .size(11)
+                .size(10)
                 .font(PANEL_FONT)
                 .color(color!(0x767676)),
         ]
-        .padding([4, 4])
+        .spacing(8);
+        if privacy {
+            left = left.push(
+                text("· 隐私模式：不记录历史")
+                    .size(10)
+                    .font(PANEL_FONT_BOLD)
+                    .color(color!(0xc75600)),
+            );
+        }
+        container(
+            row![left, hspace(),
+                text("1-9 快速粘贴   ·   Esc 关闭")
+                    .size(10)
+                    .font(PANEL_FONT)
+                    .color(color!(0x767676)),
+            ]
+            .padding([6, 14]),
+        )
+        .width(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(color!(0xf7f7f7).into()),
+            ..Default::default()
+        })
         .into()
     }
 
-    /// 精简版内容：单列灰底圆角行（原版 native 口径）
+    /// 精简版内容：单列灰底圆角行（原版 .row-item / FlowBox 口径：行间距 12、边距 12）
     fn native_content(&self, items: &[&ClipEntry]) -> Element<'_, Message> {
         if items.is_empty() {
             return empty_view();
         }
-        let mut list = column![].spacing(6);
+        let mut list = column![].spacing(12);
         for e in items {
             list = list.push(native_row(e));
         }
-        scrollable(container(list).width(Length::Fill))
+        scrollable(container(list).width(Length::Fill).padding(iced::Padding { top: 8.0, right: 12.0, bottom: 8.0, left: 12.0 }))
             .height(Length::Fill)
             .into()
     }
 
-    /// 设置视图：Win10 剪贴板设置口径（历史开关 / 隐私模式 / 排除应用 / 面板样式）
+    /// 设置视图：对齐 Python SettingsWindow 全部设置项（样式/热键/上限/三选一策略/
+    /// 重启清空/自动清除/排除应用/登录自启/合规提示），即时写回主配置
     fn settings_view(&self) -> Element<'_, Message> {
         let cfg = &self.cfg;
+        let max_items = cfg.clipboard_max_items.to_string();
+        let auto_clear = cfg.clipboard_auto_clear_minutes.to_string();
+        let policy = HistoryPolicy::from_cfg(cfg);
         let toggle = |label: &'static str, on: bool, msg: Message| -> Element<'static, Message> {
             row![
                 text(label).size(12).font(PANEL_FONT).color(color!(0x1a1a1a)),
@@ -426,66 +648,102 @@ impl ClipPanel {
             ]
             .into()
         };
-        let style_row = row![
-            text("面板样式").size(12).font(PANEL_FONT).color(color!(0x1a1a1a)),
-            hspace(),
-            Self::header_button(
-                text(if self.enhanced { "增强版" } else { "精简版" })
-                    .size(11)
-                    .font(PANEL_FONT)
-                    .color(color!(0x0078d7))
-                    .into(),
+        let choice = |label: &'static str, selected: bool, msg: Message| -> Element<'static, Message> {
+            button(
+                row![
+                    text(if selected { "● " } else { "○ " })
+                        .size(11)
+                        .font(PANEL_FONT)
+                        .color(if selected { color!(0x0078d7) } else { color!(0x8a8a8a) }),
+                    text(label).size(12).font(PANEL_FONT).color(color!(0x1a1a1a)),
+                ]
+                .spacing(2),
             )
-            .on_press(Message::StyleSwitch),
-        ];
+            .padding([5, 8])
+            .width(Length::Fill)
+            .style(move |_, _| button::Style {
+                background: Some(if selected { color!(0xe8f0fe) } else { color!(0xffffff) }.into()),
+                border: iced::Border {
+                    color: if selected { color!(0x0078d7) } else { color!(0xe2e2e2) },
+                    width: 1.0,
+                    radius: 3.0.into(),
+                },
+                ..Default::default()
+            })
+            .on_press(msg)
+            .into()
+        };
+        let heading = |label: &'static str| -> Element<'static, Message> {
+            text(label).size(12).font(PANEL_FONT_BOLD).color(color!(0x0078d7)).into()
+        };
+        let field = |label: &'static str, control: Element<'static, Message>| -> Element<'static, Message> {
+            row![
+                text(label).size(11).font(PANEL_FONT).color(color!(0x353535)),
+                hspace(),
+                control,
+            ]
+            .spacing(6)
+            .into()
+        };
+        let input_style = input_style;
         let body = column![
             row![
-                text("剪贴板设置").size(14).font(PANEL_FONT).color(color!(0x1a1a1a)),
+                text("剪贴板设置").size(15).font(PANEL_FONT_BOLD).color(color!(0x1a1a1a)),
                 hspace(),
-                Self::header_button(
-                    text("返回").size(11).font(PANEL_FONT).color(color!(0x555555)).into(),
-                )
-                .on_press(Message::SettingsClose),
+                link_button("返回", 12.0, Message::SettingsClose),
             ],
-            container(toggle("剪贴板历史", cfg.clipboard_history,
-                Message::HistoryToggled(!cfg.clipboard_history)))
-                .padding([10, 10])
+            heading("界面样式"),
+            choice("Win10 原生精简", !self.enhanced, Message::StyleSwitch),
+            choice("增强版（分类 / 搜索 / 状态栏 / 徽章）", self.enhanced, Message::StyleSwitch),
+            heading("常规"),
+            field("全局快捷键",
+                text_input("Super+V", &cfg.clipboard_hotkey)
+                    .size(12).font(PANEL_FONT).width(150.0).padding([4, 8])
+                    .style(input_style).on_input(Message::HotkeyChanged).into()),
+            field("历史记录上限",
+                text_input("50", &max_items)
+                    .size(12).font(PANEL_FONT).width(90.0).padding([4, 8])
+                    .style(input_style).on_input(Message::MaxItemsChanged).into()),
+            heading("历史记录策略（三选一，互斥）"),
+            choice("保存历史到磁盘（重启后保留）", policy == HistoryPolicy::Persist,
+                Message::HistoryPolicySelected(HistoryPolicy::Persist)),
+            choice("仅本次会话记录（不落盘，退出清空）", policy == HistoryPolicy::Memory,
+                Message::HistoryPolicySelected(HistoryPolicy::Memory)),
+            choice("隐私模式（不记录任何历史）", policy == HistoryPolicy::Privacy,
+                Message::HistoryPolicySelected(HistoryPolicy::Privacy)),
+            heading("自动清理与排除"),
+            field("自动清除(分钟, 0=关闭)",
+                text_input("0", &auto_clear)
+                    .size(12).font(PANEL_FONT).width(90.0).padding([4, 8])
+                    .style(input_style).on_input(Message::AutoClearMinutesChanged).into()),
+            container(toggle("重启时清空未固定条目", cfg.clipboard_clear_on_reboot,
+                Message::ClearOnRebootToggled(!cfg.clipboard_clear_on_reboot)))
+                .padding([8, 10])
                 .style(|_| container::Style {
                     background: Some(color!(0xffffff).into()),
                     border: iced::Border { color: color!(0xe2e2e2), width: 1.0, radius: 3.0.into() },
                     ..Default::default()
                 }),
-            container(toggle("隐私模式（不记录历史）", cfg.clipboard_privacy,
-                Message::PrivacyToggled(!cfg.clipboard_privacy)))
-                .padding([10, 10])
+            container(toggle("登录时自动启动", cfg.clipboard_autostart,
+                Message::AutostartToggled(!cfg.clipboard_autostart)))
+                .padding([8, 10])
                 .style(|_| container::Style {
                     background: Some(color!(0xffffff).into()),
                     border: iced::Border { color: color!(0xe2e2e2), width: 1.0, radius: 3.0.into() },
                     ..Default::default()
                 }),
-            container(style_row)
-                .padding([10, 10])
-                .style(|_| container::Style {
-                    background: Some(color!(0xffffff).into()),
-                    border: iced::Border { color: color!(0xe2e2e2), width: 1.0, radius: 3.0.into() },
-                    ..Default::default()
-                }),
-            text("排除应用（WM_CLASS，逗号分隔）")
-                .size(11)
-                .font(PANEL_FONT)
-                .color(color!(0x767676)),
-            text_input("如：PasswordManager,1Password", &cfg.clipboard_exclude_apps)
-                .size(12)
-                .font(PANEL_FONT)
-                .padding([6, 8])
-                .on_input(Message::ExcludeAppsChanged),
-            text("修改即时写回配置；隐私模式/排除应用下次复制生效")
-                .size(10)
-                .font(PANEL_FONT)
-                .color(color!(0x9a9a9a)),
+            text("排除的应用（WM_CLASS，逗号分隔）")
+                .size(11).font(PANEL_FONT).color(color!(0x767676)),
+            text_input("如：firefox, chromium, gnome-terminal", &cfg.clipboard_exclude_apps)
+                .size(12).font(PANEL_FONT).padding([6, 8])
+                .style(input_style).on_input(Message::ExcludeAppsChanged),
+            text("合规提示：仅本地保存、不云同步；X11 下任意进程可读剪贴板，勿记录口令或涉密信息。")
+                .size(10).font(PANEL_FONT).color(color!(0xc75600)),
+            text("样式/热键变更重启生效；其余即时写回配置")
+                .size(10).font(PANEL_FONT).color(color!(0x9a9a9a)),
         ]
         .spacing(8);
-        scrollable(container(body).width(Length::Fill).padding(4))
+        scrollable(container(body).width(Length::Fill).padding([10, 12]))
             .height(Length::Fill)
             .into()
     }
@@ -497,17 +755,25 @@ impl ClipPanel {
 
 // ---------------- 条目 UI ----------------
 
-/// 空状态（两样式共用文案口径）
+/// 空状态（对齐 Python .empty-title / .empty-sub + 48px 剪贴板 SVG）
 fn empty_view() -> Element<'static, Message> {
+    let clip = SVG_CLIPBOARD.replace("{bg}", "#f8f8f8").replace("{fg}", "#b4b4b4");
     container(
         column![
-            text("剪贴板为空").size(14).font(PANEL_FONT).color(color!(0x555555)),
-            text("复制文本或图片后，按 Super+V 查看历史")
+            svg(svg::Handle::from_memory(clip.into_bytes()))
+                .width(48.0)
+                .height(48.0),
+            text("剪贴板为空")
+                .size(14)
+                .font(PANEL_FONT_BOLD)
+                .color(color!(0x4a4a4a)),
+            text("复制文本、图片或文件后，按 Win+V 查看历史")
                 .size(11)
                 .font(PANEL_FONT)
-                .color(color!(0x9a9a9a)),
+                .color(color!(0x8a8a8a)),
         ]
-        .spacing(6),
+        .spacing(8)
+        .align_x(iced::alignment::Horizontal::Center),
     )
     .width(Length::Fill)
     .height(Length::Fill)
@@ -516,9 +782,16 @@ fn empty_view() -> Element<'static, Message> {
     .into()
 }
 
-/// 图片条目的缩略占位框（无 iced image 特性：灰底框 + 居中"[图片]"），
-/// 尺寸按样式取 THUMB_NATIVE / THUMB_ENHANCED，定尺寸防撑高行/卡片
-fn thumb_box(box_wh: (f32, f32)) -> Element<'static, Message> {
+/// 图片条目缩略图：从 blob 读入真实图片并等比缩放居中（对齐 Python load_thumbnail_image），
+/// 解码/读取失败则回退灰底占位框；定尺寸防撑高行/卡片
+fn thumb_box(box_wh: (f32, f32), e: &ClipEntry) -> Element<'static, Message> {
+    if let Some(bytes) = super::read_blob(&e.id) {
+        return iced::widget::image(iced::widget::image::Handle::from_bytes(bytes))
+            .width(box_wh.0)
+            .height(box_wh.1)
+            .content_fit(iced::ContentFit::Contain)
+            .into();
+    }
     container(text("[图片]").size(11).font(PANEL_FONT).color(color!(0x8a8a8a)))
         .width(box_wh.0)
         .height(box_wh.1)
@@ -564,158 +837,235 @@ fn native_clickable(
         .on_press(Message::Paste(id, kind))
 }
 
-/// 精简版行：左缩略图/占位，中间两行文本（预览 + 元信息），右图钉 + 叉号
+/// 精简版行：对齐 Python .row-item（灰底 #f2f2f2 / pinned #e8f1fb、圆角 4px、高 70px、
+/// 左侧缩略图 72x44 或文件图标、中间 13px 两行省略文本、右侧 22x22 SVG 图钉 + 叉号）
 fn native_row(e: &ClipEntry) -> Element<'static, Message> {
     let id = e.id.clone();
     let kind = e.kind;
     let pinned = e.pinned;
     let preview = if e.kind == ClipKind::Image {
-        String::new()
+        "[图片]".to_string()
     } else {
-        e.preview.clone()
-    };
-    let meta = match e.kind {
-        ClipKind::Image => format!("图片 · {:.1} KB", e.size as f64 / 1024.0),
-        ClipKind::Text | ClipKind::File | ClipKind::Link => {
-            format!("{} · {}", fmt_size(e.size), fmt_ts(e.ts))
+        let s = e.preview.replace(['\n', '\r'], " ");
+        let chars: Vec<char> = s.chars().collect();
+        if chars.len() > 46 {
+            format!("{}…", chars[..46].iter().collect::<String>())
+        } else {
+            s
         }
     };
-
-    let body = column![
-        text(preview)
-            .size(12)
-            .font(PANEL_FONT)
-            .color(color!(0x1a1a1a)),
-        text(meta).size(10).font(PANEL_FONT).color(color!(0x767676)),
-    ]
-    .spacing(2);
+    let text_color = if e.kind == ClipKind::Link {
+        color!(0x0078d7)
+    } else {
+        color!(0x1a1a1a)
+    };
 
     let mut main = row![].spacing(10).align_y(iced::alignment::Vertical::Center);
     if e.kind == ClipKind::Image {
-        main = main.push(thumb_box(THUMB_NATIVE));
+        main = main.push(thumb_box(THUMB_NATIVE, e));
+    } else if e.kind == ClipKind::File {
+        main = main.push(
+            svg(svg::Handle::from_memory(SVG_FILE.as_bytes().to_vec()))
+                .width(22.0)
+                .height(22.0),
+        );
     }
     main = main.push(
-        container(body)
-            .width(Length::Fill)
-            .center_y(Length::Shrink),
+        container(
+            text(preview)
+                .size(13)
+                .font(PANEL_FONT)
+                .color(text_color),
+        )
+        .width(Length::Fill)
+        .center_y(Length::Shrink),
     );
 
-    let pin_label = if pinned { "已固定" } else { "固定" };
-    let pin_color = if pinned { color!(0x0078d7) } else { color!(0x555555) };
     let actions = row![
-        button(text(pin_label).size(10).font(PANEL_FONT).color(pin_color))
-            .padding([3, 6])
-            .style(ghost_button_style)
-            .on_press(Message::PinToggled(id.clone())),
-        button(text("✕").size(10).font(PANEL_FONT).color(color!(0x767676)))
-            .padding([3, 6])
-            .style(ghost_button_style)
-            .on_press(Message::Delete(id.clone())),
+        icon_button(
+            svg_icon(
+                if pinned { SVG_PIN_FILLED } else { SVG_PIN },
+                13.0,
+                if pinned { "#0078d7" } else { "#a0a0a0" },
+            ),
+            (22.0, 22.0),
+            Message::PinToggled(id.clone()),
+            pinned,
+        ),
+        icon_button(
+            svg_icon(SVG_CLOSE, 13.0, "#a0a0a0"),
+            (22.0, 22.0),
+            Message::Delete(id.clone()),
+            false,
+        ),
     ]
     .spacing(2)
     .align_y(iced::alignment::Vertical::Center);
 
-    // 单层白底圆角卡片，点击区铺满左侧剩余宽度，操作按钮贴右对齐
     let full = row![native_clickable(main, id.clone(), kind), actions]
-        .spacing(4)
-        .padding([8, 10])
+        .spacing(2)
         .width(Length::Fill)
         .align_y(iced::alignment::Vertical::Center);
 
     container(full)
         .width(Length::Fill)
+        .height(70.0)
+        .padding(iced::Padding { top: 8.0, right: 10.0, bottom: 8.0, left: 12.0 })
         .style(move |_| container::Style {
-            background: Some(color!(0xffffff).into()),
+            background: Some(if pinned { color!(0xe8f1fb) } else { color!(0xf2f2f2) }.into()),
             border: iced::Border {
-                color: if pinned { color!(0x0078d7) } else { color!(0xe2e2e2) },
-                width: 1.0,
-                radius: 3.0.into(),
+                color: iced::Color::TRANSPARENT,
+                width: 0.0,
+                radius: 4.0.into(),
             },
             ..Default::default()
         })
         .into()
 }
 
-/// 增强版卡片：操作行（图钉 + 叉号）+ 居中缩略框 / 3 行预览（186x110）
-fn enhanced_card(e: &ClipEntry) -> Element<'static, Message> {
+fn kind_label(kind: ClipKind) -> &'static str {
+    match kind {
+        ClipKind::Text => "文本",
+        ClipKind::Image => "图片",
+        ClipKind::File => "文件",
+        ClipKind::Link => "链接",
+    }
+}
+
+/// 增强版卡片：对齐 Python .card（186x110、#fafafa + #e5e5e5 边框、
+/// 元信息头 + 20x20 SVG 图钉/叉号、居中缩略框或 3 行预览、底部数字徽章/已固定）
+fn enhanced_card(e: &ClipEntry, idx: usize) -> Element<'static, Message> {
     let id = e.id.clone();
     let pinned = e.pinned;
     let actions = row![
-        button(text(if pinned { "📌" } else { "–" }).size(11).color(if pinned {
-            color!(0x0078d7)
-        } else {
-            color!(0xa0a0a0)
-        }))
-        .padding(2)
-        .style(ghost_button_style)
-        .on_press(Message::PinToggled(id.clone())),
-        hspace(),
-        button(text("✕").size(11).color(color!(0xa0a0a0)))
-            .padding(2)
-            .style(ghost_button_style)
-            .on_press(Message::Delete(id.clone())),
+        icon_button(
+            svg_icon(
+                if pinned { SVG_PIN_FILLED } else { SVG_PIN },
+                13.0,
+                if pinned { "#0078d7" } else { "#a0a0a0" },
+            ),
+            (20.0, 20.0),
+            Message::PinToggled(id.clone()),
+            pinned,
+        ),
+        icon_button(
+            svg_icon(SVG_CLOSE, 13.0, "#a0a0a0"),
+            (20.0, 20.0),
+            Message::Delete(id.clone()),
+            false,
+        ),
     ]
-    .width(Length::Fill);
+    .spacing(1);
+
+    let header = row![
+        text(format!("{} · {}", kind_label(e.kind), fmt_ts(e.ts)))
+            .size(10)
+            .font(PANEL_FONT)
+            .color(color!(0x8a8a8a)),
+        hspace(),
+        actions,
+    ];
 
     let body: Element<'static, Message> = if e.kind == ClipKind::Image {
-        thumb_box(THUMB_ENHANCED)
+        container(thumb_box(THUMB_ENHANCED, e))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .into()
     } else {
-        container(
-            text(e.preview.clone())
-                .size(11)
+        let mut inner = row![].spacing(4).align_y(iced::alignment::Vertical::Top);
+        if e.kind == ClipKind::File {
+            inner = inner.push(
+                svg(svg::Handle::from_memory(SVG_FILE.as_bytes().to_vec()))
+                    .width(20.0)
+                    .height(20.0),
+            );
+        }
+        let s = e.preview.replace(['\n', '\r'], " ");
+        let chars: Vec<char> = s.chars().collect();
+        let shown: String = if chars.len() > 60 {
+            format!("{}…", chars[..60].iter().collect::<String>())
+        } else {
+            s
+        };
+        inner = inner.push(
+            text(shown)
+                .size(12)
                 .font(PANEL_FONT)
-                .color(color!(0x1a1a1a)),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .center_y(Length::Fill)
-        .into()
+                .color(if e.kind == ClipKind::Link {
+                    color!(0x0078d7)
+                } else {
+                    color!(0x262626)
+                }),
+        );
+        container(inner)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_y(Length::Shrink)
+            .into()
     };
 
+    let mut footer = row![].spacing(4).align_y(iced::alignment::Vertical::Center);
+    if idx < 9 {
+        footer = footer.push(
+            container(text(format!("{}", idx + 1)).size(10).font(PANEL_FONT).color(color!(0x595959)))
+                .padding([0, 4])
+                .style(|_| container::Style {
+                    background: Some(color!(0xe8e8e8).into()),
+                    border: iced::Border {
+                        color: iced::Color::TRANSPARENT,
+                        width: 0.0,
+                        radius: 3.0.into(),
+                    },
+                    ..Default::default()
+                }),
+        );
+    }
+    footer = footer.push(hspace());
+    if pinned {
+        footer = footer.push(
+            text("已固定").size(10).font(PANEL_FONT).color(color!(0x8a8a8a)),
+        );
+    }
+    let footer = footer.width(Length::Fill);
+
     container(
-        column![actions, body].spacing(4),
+        column![header, body, footer].spacing(4),
     )
     .width(CARD_W)
     .height(CARD_H)
-    .padding([6, 9])
+    .padding(iced::Padding { top: 7.0, right: 9.0, bottom: 6.0, left: 9.0 })
     .style(move |_| container::Style {
-        background: Some(color!(0xffffff).into()),
+        background: Some(color!(0xfafafa).into()),
         border: iced::Border {
-            color: if pinned { color!(0x0078d7) } else { color!(0xe2e2e2) },
+            color: color!(0xe5e5e5),
             width: 1.0,
-            radius: 3.0.into(),
+            radius: 4.0.into(),
         },
         ..Default::default()
     })
     .into()
 }
 
-/// Win10 幽灵按钮样式：常态透明无边框，悬停浅灰、按下更深。
-/// 统一头部与条目操作按钮（默认样式是 iced 蓝底，与 Win10 浅色主题不符）
-fn ghost_button_style(_theme: &Theme, status: button::Status) -> button::Style {
-    let background = match status {
-        button::Status::Hovered => Some(color!(0xe9e9e9).into()),
-        button::Status::Pressed => Some(color!(0xdcdcdc).into()),
-        _ => None,
-    };
-    button::Style {
-        background,
+/// 设置页输入框样式：常态浅灰底，聚焦白底蓝边（对齐 Python .search:focus）
+fn input_style(_theme: &Theme, status: iced::widget::text_input::Status) -> iced::widget::text_input::Style {
+    let focused = matches!(status, iced::widget::text_input::Status::Focused { .. });
+    iced::widget::text_input::Style {
+        background: iced::Background::Color(if focused {
+            color!(0xffffff)
+        } else {
+            color!(0xf2f2f2)
+        }),
         border: iced::Border {
-            color: iced::Color::TRANSPARENT,
-            width: 0.0,
-            radius: 2.0.into(),
+            color: if focused { color!(0x0078d7) } else { color!(0xe2e2e2) },
+            width: 1.0,
+            radius: 3.0.into(),
         },
-        ..Default::default()
-    }
-}
-
-fn fmt_size(n: u64) -> String {
-    if n < 1024 {
-        format!("{n} B")
-    } else if n < 1024 * 1024 {
-        format!("{:.1} KB", n as f64 / 1024.0)
-    } else {
-        format!("{:.1} MB", n as f64 / (1024.0 * 1024.0))
+        icon: color!(0x767676),
+        placeholder: color!(0x8a8a8a),
+        value: color!(0x262626),
+        selection: color!(0xcce8ff),
     }
 }
 
@@ -757,6 +1107,31 @@ fn restart_self() {
         .stderr(std::process::Stdio::null())
         .spawn();
     std::process::exit(0);
+}
+
+/// 登录自启：写/删 ~/.config/autostart/win10taskmon.desktop（对齐 Python autostart）
+fn set_autostart(on: bool) {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let dir = PathBuf::from(home).join(".config/autostart");
+    let path = dir.join("win10taskmon.desktop");
+    if !on {
+        let _ = std::fs::remove_file(path);
+        return;
+    }
+    let _ = std::fs::create_dir_all(&dir);
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("win10taskmon"));
+    let main_exe = exe.with_file_name("win10taskmon");
+    let exec = if main_exe.exists() {
+        main_exe.to_string_lossy().into_owned()
+    } else {
+        "win10taskmon".to_string()
+    };
+    let content = format!(
+        "[Desktop Entry]\nType=Application\nName=win10taskmon\n\
+         Comment=Win10-style system monitor with clipboard history\n\
+         Exec={exec}\nX-GNOME-Autostart-enabled=true\nNoDisplay=false\n"
+    );
+    let _ = std::fs::write(path, content);
 }
 
 /// 防双开：clipboard_panel.pid + 进程名校验

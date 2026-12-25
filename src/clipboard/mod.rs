@@ -353,11 +353,12 @@ pub fn save_entry(kind: ClipKind, data: &[u8], entries: &mut Vec<ClipEntry>) -> 
 
 /// 裁剪：保留全部固定条目 + 最新 MAX_ENTRIES 条未固定；删除被裁者的孤儿 blob
 fn trim_entries(entries: &mut Vec<ClipEntry>) {
+    let limit = crate::config::Config::load().clipboard_max_items as usize;
     let mut unpinned = 0usize;
     let mut keep = Vec::with_capacity(entries.len());
     let mut removed_ids = Vec::new();
     for e in entries.drain(..) {
-        if e.pinned || unpinned < MAX_ENTRIES {
+        if e.pinned || unpinned < limit {
             if !e.pinned {
                 unpinned += 1;
             }
@@ -377,9 +378,28 @@ fn trim_entries(entries: &mut Vec<ClipEntry>) {
 
 /// 读全部条目（按索引序：最新在前）
 pub fn load_entries() -> Vec<ClipEntry> {
-    match std::fs::read_to_string(index_path()) {
+    let mut entries: Vec<ClipEntry> = match std::fs::read_to_string(index_path()) {
         Ok(text) => text.lines().filter_map(entry_from_json).collect(),
-        Err(_) => Vec::new(),
+        Err(_) => return Vec::new(),
+    };
+    // 原版 auto_clear_minutes：自动清除超时未固定条目（固定条目不受影响）
+    let cfg = crate::config::Config::load();
+    if cfg.clipboard_auto_clear_minutes > 0 {
+        let cutoff = unix_now().saturating_sub(cfg.clipboard_auto_clear_minutes as u64 * 60);
+        let before = entries.len();
+        entries.retain(|e| e.pinned || e.ts >= cutoff);
+        if entries.len() != before {
+            let _ = write_index(&entries);
+        }
+    }
+    entries
+}
+
+/// 启动策略：clear_on_reboot / 仅本次会话（persist=false） / 隐私模式 → 清空未固定历史
+pub fn apply_startup_policy() {
+    let cfg = crate::config::Config::load();
+    if cfg.clipboard_clear_on_reboot || !cfg.clipboard_persist || cfg.clipboard_privacy {
+        clear_unpinned();
     }
 }
 

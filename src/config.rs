@@ -45,6 +45,18 @@ pub struct Config {
     pub clipboard_privacy: bool,
     /// 剪贴板排除应用（原版 exclude_apps：WM_CLASS 子串，逗号分隔）
     pub clipboard_exclude_apps: String,
+    /// 剪贴板全局热键（原版 hotkey，默认 Super+V，重启生效）
+    pub clipboard_hotkey: String,
+    /// 剪贴板历史上限（原版 max_items，1..=500，默认 50）
+    pub clipboard_max_items: u32,
+    /// 剪贴板磁盘持久化（原版 persist；与隐私模式互斥，false=仅本次会话）
+    pub clipboard_persist: bool,
+    /// 启动时清空未固定条目（原版 clear_on_reboot）
+    pub clipboard_clear_on_reboot: bool,
+    /// 自动清除未固定条目分钟数（原版 auto_clear_minutes，0=关闭）
+    pub clipboard_auto_clear_minutes: u32,
+    /// 登录时自动启动（原版 autostart）
+    pub clipboard_autostart: bool,
 }
 
 impl Default for Config {
@@ -71,6 +83,12 @@ impl Default for Config {
             clipboard_history: true,
             clipboard_privacy: false,
             clipboard_exclude_apps: String::new(),
+            clipboard_hotkey: "Super+V".to_string(),
+            clipboard_max_items: 50,
+            clipboard_persist: true,
+            clipboard_clear_on_reboot: false,
+            clipboard_auto_clear_minutes: 0,
+            clipboard_autostart: false,
         }
     }
 }
@@ -150,8 +168,30 @@ impl Config {
                 "clipboard_history" => cfg.clipboard_history = parse_bool(value),
                 "clipboard_privacy" => cfg.clipboard_privacy = parse_bool(value),
                 "clipboard_exclude_apps" => cfg.clipboard_exclude_apps = value.to_string(),
+                "clipboard_hotkey" => {
+                    if !value.is_empty() {
+                        cfg.clipboard_hotkey = value.to_string();
+                    }
+                }
+                "clipboard_max_items" => {
+                    if let Ok(v) = value.parse::<u32>() {
+                        cfg.clipboard_max_items = v.clamp(1, 500);
+                    }
+                }
+                "clipboard_persist" => cfg.clipboard_persist = parse_bool(value),
+                "clipboard_clear_on_reboot" => cfg.clipboard_clear_on_reboot = parse_bool(value),
+                "clipboard_auto_clear_minutes" => {
+                    if let Ok(v) = value.parse::<u32>() {
+                        cfg.clipboard_auto_clear_minutes = v.min(1440);
+                    }
+                }
+                "clipboard_autostart" => cfg.clipboard_autostart = parse_bool(value),
                 _ => {}
             }
+        }
+        // 互斥不变量：隐私模式不得与磁盘持久化同时开启（隐私优先）
+        if cfg.clipboard_privacy {
+            cfg.clipboard_persist = false;
         }
         cfg
     }
@@ -181,7 +221,13 @@ impl Config {
              show_cpu_temp = {}\n\
              clipboard_history = {}\n\
              clipboard_privacy = {}\n\
-             clipboard_exclude_apps = {}\n",
+             clipboard_exclude_apps = {}\n\
+             clipboard_hotkey = {}\n\
+             clipboard_max_items = {}\n\
+             clipboard_persist = {}\n\
+             clipboard_clear_on_reboot = {}\n\
+             clipboard_auto_clear_minutes = {}\n\
+             clipboard_autostart = {}\n",
             self.enable_hwmon,
             self.sample_interval_ms,
             self.window_points,
@@ -201,7 +247,13 @@ impl Config {
             self.show_cpu_temp,
             self.clipboard_history,
             self.clipboard_privacy,
-            self.clipboard_exclude_apps
+            self.clipboard_exclude_apps,
+            self.clipboard_hotkey,
+            self.clipboard_max_items,
+            self.clipboard_persist,
+            self.clipboard_clear_on_reboot,
+            self.clipboard_auto_clear_minutes,
+            self.clipboard_autostart
         )
     }
 
@@ -294,6 +346,7 @@ mod tests {
             clipboard_history: false,
             clipboard_privacy: false,
             clipboard_exclude_apps: String::new(),
+            ..Config::default()
         };
         let text = format!(
             "enable_hwmon = {}\nsample_interval_ms = {}\nwindow_points = {}\nhigh_temp_threshold = {}\nnotify_enabled = {}\nshow_kernel_time = {}\nper_core = {}\npaused = {}\ncompact = {}\ncompact_graphs = {}\ntaskbar_panel = {}\ncompact_w = {}\ncompact_h = {}\nproc_tree = {}",
@@ -362,5 +415,61 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
         assert_eq!(parsed.startup_page, "performance");
         assert!(parsed.clipboard_history, "未写出的字段回退默认值");
+    }
+
+    #[test]
+    fn test_clipboard_settings_roundtrip_and_exclusivity() {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _g = LOCK.lock().unwrap();
+        let cfg = Config {
+            clipboard_hotkey: "Ctrl+Shift+V".to_string(),
+            clipboard_max_items: 120,
+            clipboard_persist: false,
+            clipboard_privacy: true, // 隐私与持久化互斥：隐私优先
+            clipboard_clear_on_reboot: true,
+            clipboard_auto_clear_minutes: 30,
+            clipboard_autostart: true,
+            clipboard_exclude_apps: "firefox, chromium".to_string(),
+            ..Config::default()
+        };
+        let text = cfg.to_text();
+        for line in [
+            "clipboard_hotkey = Ctrl+Shift+V",
+            "clipboard_max_items = 120",
+            "clipboard_persist = false",
+            "clipboard_privacy = true",
+            "clipboard_clear_on_reboot = true",
+            "clipboard_auto_clear_minutes = 30",
+            "clipboard_autostart = true",
+            "clipboard_exclude_apps = firefox, chromium",
+        ] {
+            assert!(text.lines().any(|l| l.trim() == line), "缺少 {line}");
+        }
+        // 经临时 HOME 走真实 load() 验证解析与互斥不变量
+        let home = std::env::temp_dir().join(format!("w10tm-clip-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let conf_dir = home.join(".config/win10taskmon");
+        std::fs::create_dir_all(&conf_dir).unwrap();
+        std::fs::write(conf_dir.join("win10taskmon.conf"), &text).unwrap();
+        let orig_home = std::env::var("HOME").unwrap_or_default();
+        std::env::set_var("HOME", &home);
+        let parsed = Config::load();
+        std::env::set_var("HOME", &orig_home);
+        let _ = std::fs::remove_dir_all(&home);
+        assert_eq!(parsed.clipboard_hotkey, "Ctrl+Shift+V");
+        assert_eq!(parsed.clipboard_max_items, 120);
+        assert_eq!(parsed.clipboard_auto_clear_minutes, 30);
+        assert!(parsed.clipboard_clear_on_reboot && parsed.clipboard_autostart);
+        assert_eq!(parsed.clipboard_exclude_apps, "firefox, chromium");
+        assert!(parsed.clipboard_privacy && !parsed.clipboard_persist, "隐私模式须关闭持久化");
+        // 手工误配同时开启时，隐私优先
+        let bad = text.replace("clipboard_persist = false", "clipboard_persist = true");
+        std::fs::create_dir_all(&conf_dir).unwrap();
+        std::fs::write(conf_dir.join("win10taskmon.conf"), &bad).unwrap();
+        std::env::set_var("HOME", &home);
+        let fixed = Config::load();
+        std::env::set_var("HOME", orig_home);
+        let _ = std::fs::remove_dir_all(&home);
+        assert!(!fixed.clipboard_persist, "隐私模式与持久化互斥兜底失效");
     }
 }
