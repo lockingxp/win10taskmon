@@ -94,11 +94,31 @@ fn panel_alive() -> bool {
             if comm.trim().starts_with("clipboard_panel")
                 || comm.trim().starts_with("win10taskmon-clipboard")
             {
+                // 僵尸态（Z）：已退出但父进程未收尸，comm 仍在 —— 视为不存活，
+                // 否则热键永远走 stop 分支，面板无法再次呼出
+                if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                    // stat 格式：pid (comm) state ...；comm 可能含空格，取最后一个 ')' 之后
+                    if let Some(state) = stat.rsplit(')').next().map(str::trim)
+                    {
+                        if state.starts_with('Z') {
+                            return false;
+                        }
+                    }
+                }
                 return true;
             }
         }
     }
     false
+}
+
+/// 收割已退出的子进程（面板由本进程 spawn，SIGTERM 后若不 waitpid
+/// 会变成僵尸，占用 pid 且干扰 panel_alive 判活）。每轮循环调用，
+/// WNOHANG 无子进程可收时立即返回。
+fn reap_children() {
+    unsafe {
+        while libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) > 0 {}
+    }
 }
 
 /// 热键行为：面板在 → 关闭；不在 → 呼出
@@ -188,23 +208,39 @@ fn run() {
     }
 
     // Super+V 热键（大小写/数字/滚动锁 8 组合全 grab，避免被锁键拦截）；
-    // ModMask 为 x11rb 新式 bitmask 包装，支持与 u16 的 | 运算
+    // ModMask 为 x11rb 新式 bitmask 包装，支持与 u16 的 | 运算。
+    // grab 冲突（如 UKUI 自带剪贴板先占）是异步 X 错误，必须 check 才能
+    // 观测到；失败时打日志便于排查"热键无响应"
     let keycode_v = find_keycode(&conn, root, 'v');
-    if let Some(kc) = keycode_v {
-        for &lock in &[0u16, 0x02] {
-            for &num in &[0u16, 0x10] {
-                for &scroll in &[0u16, 0x80] {
-                    let _ = conn.grab_key(
-                        false,
-                        root,
-                        ModMask::M4 | lock | num | scroll,
-                        kc,
-                        GrabMode::ASYNC,
-                        GrabMode::ASYNC,
-                    );
+    match keycode_v {
+        Some(kc) => {
+            let mut grabbed = 0usize;
+            for &lock in &[0u16, 0x02] {
+                for &num in &[0u16, 0x10] {
+                    for &scroll in &[0u16, 0x80] {
+                        let mask = ModMask::M4 | lock | num | scroll;
+                        let cookie =
+                            conn.grab_key(false, root, mask, kc, GrabMode::ASYNC, GrabMode::ASYNC);
+                        let _ = conn.flush();
+                        let res: Result<(), String> = match cookie {
+                            Ok(c) => c.check().map_err(|e| format!("{e}")),
+                            Err(e) => Err(format!("{e}")),
+                        };
+                        match res {
+                            Ok(()) => grabbed += 1,
+                            Err(err) => eprintln!(
+                                "[clipboard] Super+V grab {:#06x} 失败: {err}（可能被其他客户端占用）",
+                                u16::from(mask)
+                            ),
+                        }
+                    }
                 }
             }
+            if grabbed == 0 {
+                eprintln!("[clipboard] Super+V 全部 grab 失败，热键不可用");
+            }
         }
+        None => eprintln!("[clipboard] 未找到 V 键码，Super+V 热键不可用"),
     }
     let _ = conn.flush();
 
@@ -365,6 +401,9 @@ fn run() {
             }
         }
 
+        // 收割退出的面板进程，防僵尸堆积干扰判活
+        reap_children();
+
         std::thread::sleep(Duration::from_millis(POLL_MS));
     }
     // 释放热键 grab 由连接关闭自动完成
@@ -383,10 +422,16 @@ fn find_keycode(conn: &RustConnection, _root: u32, ch: char) -> Option<u8> {
     let target = ch as u32;
     for (i, &ks) in reply.keysyms.iter().enumerate() {
         if ks == target {
-            return Some(min + (i as u8 / reply.keysyms_per_keycode));
+            return Some(keycode_of_index(min, i, reply.keysyms_per_keycode));
         }
     }
     None
+}
+
+/// 由 keysym 扁平索引计算键码：keycode = min + index / per_keycode。
+/// 独立成纯函数便于回归测试（索引 >255 时先除后转，避免 u8 截断溢出）。
+pub(crate) fn keycode_of_index(min: u8, index: usize, per_keycode: u8) -> u8 {
+    min + (index / per_keycode.max(1) as usize) as u8
 }
 
 /// TARGETS 应答后的目标择优：文本优先 UTF8_STRING，其次 image/png
