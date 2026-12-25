@@ -1,0 +1,157 @@
+# win10taskmon — Win10 风格统一系统监视器
+
+任务管理器（每核 CPU 曲线、进程管理、内存/磁盘/网络）、硬件传感器页、任务栏信息展示面板与剪贴板历史一体化的桌面应用，为**银河麒麟桌面 V10**与**兆芯 KX-7000** 平台适配，纯 Rust 实现。
+
+![license](https://img.shields.io/badge/license-MIT-blue)
+
+## 功能
+
+界面严格对齐 Windows 10 原生任务管理器（浅色主题）：
+
+- **进程页（默认）**：应用/后台进程/系统进程三组可折叠列表（默认关闭进程树，可在「选项」菜单切换）；列头带全机聚合值与迷你进度条，点击排序；CPU/内存/磁盘列热力图（白→黄→橙→红，占用越高颜色越深）；底部右侧 Win10 标准灰按钮「结束任务」（先 SIGTERM，1.5 秒后仍存活则 SIGKILL）。
+- **性能页**：左侧资源栏（CPU/内存/磁盘/网络，深色缩略图+当前值），右侧深海军蓝大图（60 秒滑动窗口、暗网格、左侧 Y 轴、底部 60/30/0 秒时间轴）；CPU 总占用浅蓝面积 + 内核时间亮蓝虚线 + 温度叠加曲线（可开关）；每核视图网格；下方两列统计（利用率/速度/进程/线程/正常运行时间等）+ **每核温度独立网格**（如「核0 40℃」，超阈值红色，单位 ℃）。
+- **传感器页**：与性能页同构——左侧按芯片分组的深色缩略图列表，右侧大图 + 当前/最小/最大/临界统计；支持温度（°C）、风扇（RPM）、电压（V）、功率（W）、电流（A）、能量（J）六类 hwmon 语义。**实际可见项取决于 sysfs 是否导出**：目标平台兆芯 `zhaoxin_cputemp` 仅提供温度，风扇/电压需主板 Super-I/O 驱动加载（见「适配边界」第 4 条）；无传感器时优雅降级，不影响其它页面。
+- **任务栏信息展示面板**（`taskbar_panel`）：停靠屏幕底部的紧凑信息条，实时显示 CPU / 内存 / Swap / 磁盘占用与网络上下行速率；右键菜单可切换各项显示、调整刷新间隔、呼出主程序与选项。通过「选项」菜单开关，随主程序自启。窗口以 X11 `override_redirect` 创建（绕过窗口管理器映射，不进 `_NET_CLIENT_LIST`），任务栏不将其识别为普通窗口——无窗口按钮、无默认齿轮图标、无悬停预览。
+- **剪贴板历史**（`clipboard_history`）：X11 `CLIPBOARD` 后台采集（`Super+V` 全局热键呼出/收起，与原版 Win+V 语义一致），最多 50 条、80 ms 合并去重、全历史重排序、四类内容（文本/图片/文件/链接），支持隐私模式与按应用排除（WM_CLASS）、选中条目粘回；提供**两种面板样式**（Win10 精简版单列 / 增强版三列卡片+页签+状态栏），可在面板内切换。**默认启用**（占有 Win+V 热键），可经「选项」菜单关闭（关闭时热键随连接释放）。
+- **系统托盘图标**：SNI（StatusNotifierItem / D-Bus）协议，零新依赖实现。图标为**方形槽动态液位位图**（对标 Win10 真机截图：方形内凹槽、内部按 CPU 占用率从底部向上填充，未填充区灰底竖条纹），液位随 CPU 占用连续变化、颜色按负载分级（蓝 <70% / 黄 70–90% / 红 >90%，阈值对齐微软官方 Sysinternals Process Explorer）；提供 16/22/32 三档尺寸，负载变化时发 `NewIcon` 信号通知宿主重绘；悬浮提示实时显示 CPU / 内存占用；单击激活并置前主窗口。可经「选项 → 系统托盘图标」开关。
+- **默认页面**：「选项」菜单可设置启动时的默认页面（进程 / 性能 / 传感器 / 服务 / 用户 / 历史），写入 `startup_page` 持久化。
+- **热键**：`Ctrl+Shift+Esc` 全局唤出主程序（对齐 Win10；未运行时启动、已运行时置前），经 UKUI 自定义快捷键（dconf `/org/ukui/desktop/keybindings/`）注册；`Super+V`（Win+V）呼出剪贴板历史面板，由剪贴板采集线程以 `grab_key` 注册（含大小写/数字/滚动锁 8 组合，`clipboard_history` 默认 `true` 即占有热键）。
+- **诊断子命令**：`win10taskmon diagnose` 只读输出 CPU 身份、内核配置、传感器清单、lockdown/MSR 状态。
+
+## 构建
+
+```bash
+cargo build --release        # 产物 target/release/win10taskmon
+cargo test                   # 单元测试
+cargo clippy -- -D warnings  # 静态检查
+```
+
+依赖（均为纯 Rust，无系统库编译依赖）：
+
+| crate | 许可证 | 用途 |
+|---|---|---|
+| iced 0.14.0（tiny-skia 软件渲染 + x11/wayland + canvas） | MIT | GUI。选稳定版而非 0.15-dev：0.14 的软件渲染器为 tiny-skia，vello-cpu 仅存在于未发布 master；两者均满足"纯软件光栅化、绕开 OpenGL 限制"的约束 |
+| procfs 0.18.0 | MIT OR Apache-2.0 | `/proc/stat` 每核 CPU 时间（user/nice/system/idle/iowait/irq/softirq/steal） |
+| futures-timer 3.0 | MIT OR Apache-2.0 | 采样循环异步延时 |
+| libc 0.2 | MIT OR Apache-2.0 | SIGTERM/SIGKILL |
+| x11rb 0.13 | MIT | 剪贴板 X11 协议客户端：采集 `CLIPBOARD` selection、`Super+V` 热键 `grab_key`、粘回时充当 selection owner；托盘激活窗口 |
+
+进程采集为自研轻量 `/proc/<pid>/stat` 单次解析，不依赖 sysinfo，CPU 开销降低一个数量级。
+
+Release 配置：`opt-level="s"`、`lto=true`、`strip=true`、`codegen-units=1`。
+
+## 打包（.deb）
+
+```bash
+cargo install cargo-deb
+cargo deb
+```
+
+生成 `target/debian/win10taskmon_0.1.0-1_amd64.deb`，含 `/usr/bin/win10taskmon`、桌面入口、图标。x86_64 必交；arm64 用 `cargo deb --target aarch64-unknown-linux-gnu`（glibc 基线 2.17，麒麟 V10 的 2.28/2.31 满足）。
+
+## 配置
+
+`~/.config/win10taskmon/win10taskmon.conf`（UI 内开关会即时写回）：
+
+```ini
+enable_hwmon = true          # 硬件传感器采集开关
+sample_interval_ms = 1000    # 采样间隔（100–10000）
+window_points = 60           # 曲线窗口点数（10–600）
+high_temp_threshold = 90     # 高温告警阈值 °C（40–120）
+notify_enabled = true        # 桌面通知（notify-send）
+show_kernel_time = true      # CPU 页显示内核时间
+per_core = true              # CPU 页每核视图
+proc_tree = false            # 进程页树形显示（默认关闭）
+startup_page = processes     # 启动默认页面：processes/performance/sensors/services/users/history
+show_cpu_temp = true         # CPU 页叠加温度曲线
+taskbar_panel = false        # 任务栏信息展示面板
+tray_icon = true             # 系统托盘图标（SNI 方形液位动态填充）
+clipboard_history = true     # 剪贴板历史（默认启用，注册 Super+V 热键）
+clipboard_privacy = false    # 剪贴板隐私模式（不记录）
+clipboard_exclude_apps =     # 不采集的 WM_CLASS 列表（逗号分隔）
+```
+
+任务栏停靠位置、显示项与刷新间隔另存于 `~/.config/win10taskmon/panel.conf`；剪贴板历史存于 `~/.local/share/win10taskmon/clipboard/index.jsonl`，面板样式存于 `~/.config/win10taskmon/clipboard_panel.conf`。
+
+## 数据来源与 sysfs 口径
+
+- **CPU 每核时间**：`/proc/stat`（procfs crate）。差分算法：用户 = Δ(user+nice)/Δtotal；内核 = Δ(system+irq+softirq+steal)/Δtotal；iowait 计入空闲；guest 已含在 user/nice，不重复累加；Δtotal ≤ 0 跳过。聚合行本身即全机口径（100% = 全部逻辑核满载），与 Win10 一致。
+- **进程 CPU 口径**：自研轻量 `/proc/<pid>/stat` 单次解析（替代 sysinfo 的每进程多文件扫描，CPU 开销降一个数量级），进程 ΔCPU 时间 / 全机 Δtotal 得 Win10 全机口径（占满 1 核 = 100/N%，整机满载 = 100%），进程页/用户页/列头聚合共享同一口径。
+- **温度**：`/sys/class/hwmon/hwmonN/tempM_input`，毫摄氏度 ÷1000；若 hwmonN/ 下无属性，回退扫描其 `device` 符号链接指向的目录（兼容旧式驱动布局，如麒麟内核 zhaoxin_cputemp 3.0.0）。`/sys/class/thermal/thermal_zoneZ/temp` 同口径。恒定 `25000`/`27000` m°C 的 ACPI 热区视为固件占位假值，标记并排除告警。
+- **风扇**：`fanM_input`，RPM 原始值。**电压**：`inM_input`，毫伏 ÷1000。**功率**：`powerM_input`，微瓦 ÷10⁶。**电流**：`currM_input`，毫安 ÷1000。**能量**：`energyM_input`，微焦 ÷10⁶。
+- **内存**：`/proc/meminfo`（已用 = MemTotal − MemAvailable，Win10 口径）。
+- **磁盘**：`/proc/diskstats`（仅物理盘 sd*/vd*/nvme*/hd*/mmcblk*，扇区 ×512）。
+- **网络**：`/proc/net/dev`（排除 lo）。
+- **频率**：优先 `scaling_cur_freq`（kHz），回退 `/proc/cpuinfo` 的 `cpu MHz`。
+
+## 兆芯 KX-7000 适配边界（重要）
+
+1. **主线 `coretemp` 硬性无效**：`drivers/hwmon/coretemp.c` 仅匹配 Intel（`X86_MATCH_VENDOR_FEATURE(INTEL, X86_FEATURE_DTHERM)`）；KX-7000 报 `CentaurHauls Family 7`，不是 Intel Family 6。不要按"modprobe coretemp"类教程操作。
+2. **CPU 温度正确来源**：兆芯专用驱动 `zhaoxin_cputemp`（`CONFIG_SENSORS_ZHAOXIN_CPUTEMP`，未进主线，见 openEuler PR #9110）。**本机（银河麒麟桌面 V10 教育版，内核 5.4.18-125-generic）已确认编入为模块且已加载**：`/sys/class/hwmon/hwmon0..7` 共 8 个 `zhaoxin_cputemp` 实例；注意该驱动（v3.0.0）把 tempN_input 等属性挂在平台设备目录 `/sys/devices/platform/zhaoxin_cputemp.0/`（非标准 hwmon 布局，libsensors 显示为 isa 适配器），本程序已自动兼容该布局，每核温度实测 46–72 °C（crit=120 °C）。
+   驱动读私有 MSR `0x1423`，换算 `EAX[23:0] × 1000` m°C（**直接摄氏温度值**，非 Intel `0x19C` 的 TjMax 差值）；crit/max MSR 为 `0x175b`/`0x175a`（model 0x6b/0x7b）或 `0x1416`/`0x1415`。
+3. **ACPI 兜底**：`thermal_zone` 毫摄氏度，须防 `25000`/`27000` 固件占位假值；`CONFIG_THERMAL_HWMON` 生效时会桥接为 hwmon 项被自动读取。
+4. **风扇/电压：软件已实现、本机无数据源（适配边界）**：采集与传感器页已完整支持 `fanM_input`（RPM）与 `inM_input`（V），但数据是否出现完全取决于主板 Super-I/O 驱动是否向 sysfs 导出。`zhaoxin_cputemp` **本身不提供**风扇/电压；唯一来源是主板 Super-I/O（`nct6775`/`it87`，内核 5.4 主线内置），须 **root 手动执行 `sensors-detect`** 加载发行版已签名模块后才会出现在 sysfs。当前开发/验证环境的 `/sys/class/hwmon` 无此类节点（`win10taskmon diagnose` 实测为空），目标平台在未加载 Super-I/O 驱动前亦仅显示温度；因此风扇/电压在缺少主板 Super-I/O 驱动时无法呈现，属硬件/驱动前提而非应用缺陷。猜错驱动存在风扇控制风险，勿盲目加载。
+5. **MSR 直读仅用于排障**：`modprobe msr && rdmsr -p 0 0x1423`，用完 `rmmod msr`。Secure Boot + lockdown 开启时 `/dev/cpu/*/msr` 被阻断。
+
+## 合规与安全红线
+
+- 本程序**主进程不执行** `modprobe`、`sensors-detect`、`rdmsr` 等任何提权/内核态操作；此类能力仅通过 `win10taskmon diagnose` 的文字提示或用户手动执行。
+- **许可证**：本项目 MIT。依赖 iced/procfs/futures-timer/libc/x11rb 均为 MIT（或 MIT OR Apache-2.0），不随包分发系统 GTK/Cairo 等库。
+- **功能思想参照**：界面与交互思想参照 Windows 10 任务管理器、Win10 风格开源任务管理器（TuxManager、Mission Center、Argus 等均未复制其源码、QML/图标/文案/截图；其中 TuxManager/Mission Center 为 GPL-3.0、Argus 为 AGPL-3.0，均按独立设计实现）。**未复用微软截图/图标/字体，不宣称官方兼容 Windows。**
+- 只读本机系统信息；进程结束操作须用户主动触发；不采集/上传用户数据。
+- 内核模块加载与 MSR 访问仅限自有或授权设备，并经单位信息化管理部门许可；严禁在涉密/内网执法办公机安装树外驱动或长期开放 MSR 权限。
+
+## 线程与资源模型
+
+- 采样在 iced 订阅的异步执行器线程上进行（与 UI 线程分离），1 Hz 采样、按需重绘；无 60 fps 全量重绘。进程采集由自研 `/proc/<pid>/stat` 单次解析完成，避免每进程多文件扫描；静态硬件信息（NIC 名称、DMI 等）仅采集一次并缓存，全系统 fd 计数降频。
+- 各采集器实现同一 `MetricSource` trait，由 `collect_all` 统一驱动并做**独立异常捕获**（任一后端 panic 不影响任务管理器页面）；读取失败静默降级。
+- 全部历史为定长 `RingBuffer`（默认 60 点）：8 核 × 60 点 × 2 序列 × 4 字节 < 4 KB；剪贴板历史定长 50 条；无无界增长。
+- 无 WebView、无 GTK4、无 Vulkan/wgpu 依赖（tiny-skia 纯 CPU 软件渲染）。
+- 中文字体：运行时加载 CESI 黑体（GB2312，2.8MB，`/usr/share/fonts/cesi/CESI_HT_GB2312.TTF`，麒麟自带）；按候选列表自动回退（wqy-microhei → 方正黑体 → Noto Sans CJK）。cosmic-text 的 fontdb 不扫描系统字体，故显式加载字体字节是必需的；逐字符回退保证族名不匹配时中文仍可渲染。
+- **实测常驻内存：VmRSS ≈ 32 MB**（`/proc/<pid>/status` 实测，优化后），远优于 <100 MB 目标；主采样线程常驻 CPU 约 0.6%（单核口径）。
+- 任务栏信息面板、剪贴板面板、托盘图标均为独立轻量进程/线程：面板通过 `panel.conf` 与启动参数传递菜单态（不持久化运行时态，避免重启自动弹菜单）；托盘 SNI 服务端直接读写 D-Bus 会话总线 Unix socket，零新依赖。
+
+## 目录结构
+
+```
+src/
+├── main.rs            入口与 CLI 分发
+├── lib.rs             模块导出
+├── config.rs          配置（key = value，无第三方依赖）
+├── diagnose.rs        只读诊断子命令
+├── tray.rs            系统托盘图标（SNI / D-Bus 零依赖服务端）
+├── tray_icon.rs       托盘方形液位位图渲染（随 CPU 占用升降+变色）
+├── dbus_wire.rs       D-Bus 复合类型线格式编解码（绝对偏移对齐）
+├── core/
+│   ├── metric.rs      MetricPoint / Snapshot / MetricSource trait / SensorKind
+│   └── ring.rs        定长环形缓冲与统计
+├── collectors/
+│   ├── proc_stat.rs   CPU/内存/磁盘/网络/进程采集（自研 /proc 解析）
+│   ├── hwmon.rs       hwmon + thermal 采集（可注入根目录，可测试）
+│   ├── gpu.rs         GPU 占用与温度
+│   ├── services.rs    systemd 服务列表
+│   ├── users.rs       登录用户会话
+│   └── history.rs     历史落盘
+├── clipboard/
+│   ├── mod.rs         历史存储（index.jsonl）/ 类型 / 容量与去重
+│   ├── monitor.rs     X11 采集 + Super+V 热键 + 粘回 selection owner
+│   └── panel.rs       双样式剪贴板面板（Win10 精简 / 增强三列）
+├── taskbar/
+│   ├── mod.rs         摘要导出（taskbar.json）
+│   ├── export.rs      信息面板数据桥接
+│   └── panel.rs       任务栏信息展示面板与右键菜单
+├── bin/
+│   ├── taskbar_panel.rs   任务栏信息面板进程入口
+│   └── clipboard_panel.rs 剪贴板历史面板进程入口
+└── ui/
+    ├── mod.rs         App 状态、订阅采样、更新与骨架（含选项菜单）
+    ├── theme.rs       Win10 风格配色与菜单投影
+    ├── graph.rs       深色时序图 canvas 组件（大图/缩略图两态）
+    ├── perf.rs        性能页（资源栏 + 详情 + 温度叠加曲线）
+    ├── process.rs     进程页（分组 + 热力图）
+    ├── sensors.rs     传感器页（资源栏 + 详情）
+    ├── services.rs    服务页
+    ├── users.rs       用户页
+    └── history_page.rs 历史页
+packaging/             .desktop 与图标
+```

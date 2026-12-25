@@ -1,0 +1,9 @@
+#!/bin/sh
+# 安装期以 root 导出 DMI 内存规格缓存，供运行时普通权限读取
+# （内存速度/插槽/外形规格来自 SMBIOS，普通权限无法直读）
+set -e
+mkdir -p /var/lib/win10taskmon
+if command -v dmidecode >/dev/null 2>&1; then
+    dmidecode -t memory -q > /var/lib/win10taskmon/dmi_memory.txt 2>/dev/null || true
+fi
+exit 0
