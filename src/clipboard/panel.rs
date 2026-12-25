@@ -18,7 +18,9 @@ use iced::keyboard::{self, key::Named, Key};
 use iced::widget::{button, column, container, row, scrollable, text, text_input, Button, Space};
 use iced::{color, window, Element, Length, Subscription, Task, Theme};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use x11rb::connection::Connection;
+use x11rb::protocol::xproto::{ConnectionExt, KeyButMask};
 use std::time::Duration;
 
 /// 精简版窗口尺寸（Win10 原生口径）
@@ -36,6 +38,34 @@ const THUMB_ENHANCED: (f32, f32) = (168.0, 54.0);
 
 /// 列表自动刷新间隔
 static REFRESH_MS: AtomicU64 = AtomicU64::new(500);
+/// 面板窗口矩形（x, y, w, h），供「点击窗口外收起」判定使用
+static PANEL_RECT: (
+    AtomicI32,
+    AtomicI32,
+    AtomicI32,
+    AtomicI32,
+) = (
+    AtomicI32::new(0),
+    AtomicI32::new(0),
+    AtomicI32::new(0),
+    AtomicI32::new(0),
+);
+
+fn set_panel_rect(x: f32, y: f32, w: f32, h: f32) {
+    PANEL_RECT.0.store(x as i32, Ordering::Relaxed);
+    PANEL_RECT.1.store(y as i32, Ordering::Relaxed);
+    PANEL_RECT.2.store(w as i32, Ordering::Relaxed);
+    PANEL_RECT.3.store(h as i32, Ordering::Relaxed);
+}
+
+fn panel_rect() -> (f32, f32, f32, f32) {
+    (
+        PANEL_RECT.0.load(Ordering::Relaxed) as f32,
+        PANEL_RECT.1.load(Ordering::Relaxed) as f32,
+        PANEL_RECT.2.load(Ordering::Relaxed) as f32,
+        PANEL_RECT.3.load(Ordering::Relaxed) as f32,
+    )
+}
 
 // ---------------- 样式配置（clipboard_panel.conf，key=value） ----------------
 
@@ -111,6 +141,13 @@ enum Message {
     ClearAll,
     /// 切换 win10 精简 / enhanced 增强样式（保存 + 自重启）
     StyleSwitch,
+    /// 进入/返回剪贴板设置视图
+    SettingsOpen,
+    SettingsClose,
+    /// 设置项：剪贴板历史开关 / 隐私模式 / 排除应用
+    HistoryToggled(bool),
+    PrivacyToggled(bool),
+    ExcludeAppsChanged(String),
     Exit,
 }
 
@@ -123,6 +160,10 @@ struct ClipPanel {
     filter: String,
     tab: Tab,
     enhanced: bool,
+    /// 是否处于设置视图
+    settings: bool,
+    /// 设置项（来自主配置，写回即时生效）
+    cfg: crate::config::Config,
 }
 
 impl ClipPanel {
@@ -132,6 +173,8 @@ impl ClipPanel {
             filter: String::new(),
             tab: Tab::All,
             enhanced: load_style() == "enhanced",
+            settings: false,
+            cfg: crate::config::Config::load(),
         }
     }
 
@@ -177,6 +220,23 @@ impl ClipPanel {
                 save_style(next);
                 restart_self();
             }
+            Message::SettingsOpen => {
+                self.cfg = crate::config::Config::load();
+                self.settings = true;
+            }
+            Message::SettingsClose => self.settings = false,
+            Message::HistoryToggled(v) => {
+                self.cfg.clipboard_history = v;
+                self.cfg.save();
+            }
+            Message::PrivacyToggled(v) => {
+                self.cfg.clipboard_privacy = v;
+                self.cfg.save();
+            }
+            Message::ExcludeAppsChanged(v) => {
+                self.cfg.clipboard_exclude_apps = v;
+                self.cfg.save();
+            }
             Message::Exit => std::process::exit(0),
         }
         Task::none()
@@ -193,7 +253,7 @@ impl ClipPanel {
         let pinned_count = self.entries.iter().filter(|e| e.pinned).count();
         let mut root = column![].spacing(0);
 
-        // 标题行（两样式共用）：剪贴板 | 全部清除 | 样式切换 | 关闭
+        // 标题行（两样式共用）：剪贴板 | 全部清除 | 样式切换 | 设置 | 关闭
         let gear_label = if self.enhanced { "精简样式" } else { "增强样式" };
         let header = row![
             text("剪贴板").size(14).font(PANEL_FONT).color(color!(0x1a1a1a)),
@@ -207,6 +267,10 @@ impl ClipPanel {
             )
             .on_press(Message::StyleSwitch),
             Self::header_button(
+                text("⚙ 设置").size(11).font(PANEL_FONT).color(color!(0x555555)).into(),
+            )
+            .on_press(Message::SettingsOpen),
+            Self::header_button(
                 text("✕").size(12).font(PANEL_FONT).color(color!(0x353535)).into(),
             )
             .padding([4, 10])
@@ -215,13 +279,17 @@ impl ClipPanel {
         .spacing(6);
         root = root.push(header);
 
-        let items = self.filtered();
-        if self.enhanced {
-            root = root.push(self.enhanced_toolbar());
-            root = root.push(self.enhanced_content(&items));
-            root = root.push(self.enhanced_statusbar(items.len(), pinned_count));
+        if self.settings {
+            root = root.push(self.settings_view());
         } else {
-            root = root.push(self.native_content(&items));
+            let items = self.filtered();
+            if self.enhanced {
+                root = root.push(self.enhanced_toolbar());
+                root = root.push(self.enhanced_content(&items));
+                root = root.push(self.enhanced_statusbar(items.len(), pinned_count));
+            } else {
+                root = root.push(self.native_content(&items));
+            }
         }
 
         container(root)
@@ -331,6 +399,97 @@ impl ClipPanel {
             .into()
     }
 
+    /// 设置视图：Win10 剪贴板设置口径（历史开关 / 隐私模式 / 排除应用 / 面板样式）
+    fn settings_view(&self) -> Element<'_, Message> {
+        let cfg = &self.cfg;
+        let toggle = |label: &'static str, on: bool, msg: Message| -> Element<'static, Message> {
+            row![
+                text(label).size(12).font(PANEL_FONT).color(color!(0x1a1a1a)),
+                hspace(),
+                button(
+                    text(if on { "开" } else { "关" })
+                        .size(11)
+                        .font(PANEL_FONT)
+                        .color(if on { color!(0xffffff) } else { color!(0x555555) }),
+                )
+                .padding([3, 12])
+                .style(move |_, _| button::Style {
+                    background: Some(if on { color!(0x0078d7) } else { color!(0xe5e5e5) }.into()),
+                    border: iced::Border {
+                        color: iced::Color::TRANSPARENT,
+                        width: 0.0,
+                        radius: 2.0.into(),
+                    },
+                    ..Default::default()
+                })
+                .on_press(msg),
+            ]
+            .into()
+        };
+        let style_row = row![
+            text("面板样式").size(12).font(PANEL_FONT).color(color!(0x1a1a1a)),
+            hspace(),
+            Self::header_button(
+                text(if self.enhanced { "增强版" } else { "精简版" })
+                    .size(11)
+                    .font(PANEL_FONT)
+                    .color(color!(0x0078d7))
+                    .into(),
+            )
+            .on_press(Message::StyleSwitch),
+        ];
+        let body = column![
+            row![
+                text("剪贴板设置").size(14).font(PANEL_FONT).color(color!(0x1a1a1a)),
+                hspace(),
+                Self::header_button(
+                    text("返回").size(11).font(PANEL_FONT).color(color!(0x555555)).into(),
+                )
+                .on_press(Message::SettingsClose),
+            ],
+            container(toggle("剪贴板历史", cfg.clipboard_history,
+                Message::HistoryToggled(!cfg.clipboard_history)))
+                .padding([10, 10])
+                .style(|_| container::Style {
+                    background: Some(color!(0xffffff).into()),
+                    border: iced::Border { color: color!(0xe2e2e2), width: 1.0, radius: 3.0.into() },
+                    ..Default::default()
+                }),
+            container(toggle("隐私模式（不记录历史）", cfg.clipboard_privacy,
+                Message::PrivacyToggled(!cfg.clipboard_privacy)))
+                .padding([10, 10])
+                .style(|_| container::Style {
+                    background: Some(color!(0xffffff).into()),
+                    border: iced::Border { color: color!(0xe2e2e2), width: 1.0, radius: 3.0.into() },
+                    ..Default::default()
+                }),
+            container(style_row)
+                .padding([10, 10])
+                .style(|_| container::Style {
+                    background: Some(color!(0xffffff).into()),
+                    border: iced::Border { color: color!(0xe2e2e2), width: 1.0, radius: 3.0.into() },
+                    ..Default::default()
+                }),
+            text("排除应用（WM_CLASS，逗号分隔）")
+                .size(11)
+                .font(PANEL_FONT)
+                .color(color!(0x767676)),
+            text_input("如：PasswordManager,1Password", &cfg.clipboard_exclude_apps)
+                .size(12)
+                .font(PANEL_FONT)
+                .padding([6, 8])
+                .on_input(Message::ExcludeAppsChanged),
+            text("修改即时写回配置；隐私模式/排除应用下次复制生效")
+                .size(10)
+                .font(PANEL_FONT)
+                .color(color!(0x9a9a9a)),
+        ]
+        .spacing(8);
+        scrollable(container(body).width(Length::Fill).padding(4))
+            .height(Length::Fill)
+            .into()
+    }
+
     fn subscription(&self) -> Subscription<Message> {
         Subscription::run(stream_refresh)
     }
@@ -377,21 +536,26 @@ fn thumb_box(box_wh: (f32, f32)) -> Element<'static, Message> {
         .into()
 }
 
-/// 点击后执行粘回的卡片主体
-fn clickable(inner: impl Into<Element<'static, Message>>, id: String, kind: ClipKind) -> iced::widget::Button<'static, Message> {
+/// 精简版点击区域：无边框、铺满整行，仅悬停淡蓝（外层卡片统一提供白底边框）
+fn native_clickable(
+    inner: impl Into<Element<'static, Message>>,
+    id: String,
+    kind: ClipKind,
+) -> iced::widget::Button<'static, Message> {
     button(container(inner).width(Length::Fill).height(Length::Fill))
         .padding(0)
+        .width(Length::Fill)
         .style(|_, status| {
             let bg = if matches!(status, button::Status::Hovered | button::Status::Pressed) {
-                color!(0xe8f0fe) // 悬停淡蓝（Win10 列表口径）
+                color!(0xe8f0fe)
             } else {
-                color!(0xffffff)
+                iced::Color::TRANSPARENT
             };
             button::Style {
                 background: Some(bg.into()),
                 border: iced::Border {
-                    color: color!(0xe2e2e2),
-                    width: 1.0,
+                    color: iced::Color::TRANSPARENT,
+                    width: 0.0,
                     radius: 2.0.into(),
                 },
                 ..Default::default()
@@ -426,11 +590,15 @@ fn native_row(e: &ClipEntry) -> Element<'static, Message> {
     ]
     .spacing(2);
 
-    let mut main = row![].spacing(10);
+    let mut main = row![].spacing(10).align_y(iced::alignment::Vertical::Center);
     if e.kind == ClipKind::Image {
         main = main.push(thumb_box(THUMB_NATIVE));
     }
-    main = main.push(container(body).center_y(Length::Shrink));
+    main = main.push(
+        container(body)
+            .width(Length::Fill)
+            .center_y(Length::Shrink),
+    );
 
     let pin_label = if pinned { "已固定" } else { "固定" };
     let pin_color = if pinned { color!(0x0078d7) } else { color!(0x555555) };
@@ -444,14 +612,16 @@ fn native_row(e: &ClipEntry) -> Element<'static, Message> {
             .style(ghost_button_style)
             .on_press(Message::Delete(id.clone())),
     ]
-    .spacing(2);
+    .spacing(2)
+    .align_y(iced::alignment::Vertical::Center);
 
-    let full = row![clickable(main, id.clone(), kind), actions]
+    // 单层白底圆角卡片，点击区铺满左侧剩余宽度，操作按钮贴右对齐
+    let full = row![native_clickable(main, id.clone(), kind), actions]
         .spacing(4)
         .padding([8, 10])
-        .width(Length::Fill);
+        .width(Length::Fill)
+        .align_y(iced::alignment::Vertical::Center);
 
-    // 行本体白底圆角；固定行左侧蓝色细条由边框颜色提示
     container(full)
         .width(Length::Fill)
         .style(move |_| container::Style {
@@ -608,6 +778,44 @@ fn guard_single_instance() {
     let _ = std::fs::write(&pid_path, std::process::id().to_string());
 }
 
+/// 点击窗口外收起（Win10 原生 Win+V 口径）：
+/// 独立 X11 连接以 ~30ms 轮询 query_pointer 的按键边沿（按下瞬间），
+/// 若按下坐标落在面板矩形外则发 Exit；不 grab 指针，不影响其它应用的正常点击。
+fn outside_click_stream() -> impl iced::futures::Stream<Item = Message> {
+    iced::stream::channel(4, |mut out: iced::futures::channel::mpsc::Sender<Message>| async move {
+        let Ok((conn, _)) = x11rb::connect(None) else {
+            return;
+        };
+        let root = conn.setup().roots[0].root;
+        let mut prev_pressed = false;
+        loop {
+            futures_timer::Delay::new(Duration::from_millis(12)).await;
+            let Some(reply) = conn.query_pointer(root).ok().and_then(|c| c.reply().ok()) else {
+                continue;
+            };
+            let pressed = reply.mask.intersects(
+                KeyButMask::BUTTON1
+                    | KeyButMask::BUTTON2
+                    | KeyButMask::BUTTON3
+                    | KeyButMask::BUTTON4
+                    | KeyButMask::BUTTON5,
+            );
+            let just_pressed = pressed && !prev_pressed;
+            prev_pressed = pressed;
+            if just_pressed {
+                let (x, y, w, h) = panel_rect();
+                let px = reply.root_x as f32;
+                let py = reply.root_y as f32;
+                let inside = px >= x && px <= x + w && py >= y && py <= y + h;
+                if !inside {
+                    let _ = out.send(Message::Exit).await;
+                    break;
+                }
+            }
+        }
+    })
+}
+
 /// Esc 关闭（两样式共用原版 key-press 口径）；
 /// iced 0.14 无 on_key_press 助手，用 keyboard::listen 过滤映射
 fn esc_subscription() -> Subscription<Message> {
@@ -634,10 +842,17 @@ pub fn run() -> iced::Result {
     } else {
         (NATIVE_W, NATIVE_H)
     };
-    let (x, y) = panel_origin(w);
+    let (x, y) = panel_origin(w, h);
+    set_panel_rect(x, y, w, h);
 
     let mut app = iced::application(panel_new, ClipPanel::update, ClipPanel::view)
-        .subscription(|p: &ClipPanel| Subscription::batch([p.subscription(), esc_subscription()]))
+        .subscription(|p: &ClipPanel| {
+            Subscription::batch([
+                p.subscription(),
+                esc_subscription(),
+                Subscription::run(outside_click_stream),
+            ])
+        })
         .theme(|_: &ClipPanel| Theme::Light)
         .title("剪贴板")
         .window(window::Settings {
@@ -660,10 +875,51 @@ pub fn run() -> iced::Result {
     app.run()
 }
 
-/// 出现位置：屏幕右上角（贴近 Win10 剪贴板弹出位置），xrandr 解析分辨率
-fn panel_origin(w: f32) -> (f32, f32) {
-    let (sw, _sh) = screen_size();
-    (sw as f32 - w - 12.0, 46.0 + 8.0)
+/// 出现位置：跟随光标（Win10 原生 Win+V 口径）——光标作为面板左上角锚点，
+/// 略偏移避免遮挡光标；靠近屏幕右/下边缘时自动向左/上翻转，保证面板完整可见。
+/// 光标读取失败则回退到右上角。
+fn panel_origin(w: f32, h: f32) -> (f32, f32) {
+    let (sw, sh) = screen_size();
+    let (sw, sh) = (sw as f32, sh as f32);
+    let margin = 8.0;
+    let offset = 6.0;
+    let Some((cx, cy)) = cursor_position() else {
+        return (sw - w - margin, 54.0);
+    };
+    // 目标：面板左上角落在光标右下 offset 处；放不下则翻到光标左/上方
+    let mut x = cx + offset;
+    if x + w > sw - margin {
+        x = cx - w - offset;
+    }
+    let mut y = cy + offset;
+    if y + h > sh - margin {
+        y = cy - h - offset;
+    }
+    // 最终夹逼到屏幕内（光标贴近边角时仍完整可见）
+    x = x.clamp(margin, (sw - w - margin).max(margin));
+    y = y.clamp(margin, (sh - h - margin).max(margin));
+    (x, y)
+}
+
+/// 读取当前光标坐标（`xdotool getmouselocation --shell` 输出 X=… / Y=…）
+fn cursor_position() -> Option<(f32, f32)> {
+    let out = std::process::Command::new("xdotool")
+        .args(["getmouselocation", "--shell"])
+        .output()
+        .ok()?;
+    let s = String::from_utf8_lossy(&out.stdout);
+    let mut x = None;
+    let mut y = None;
+    for line in s.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            match k {
+                "X" => x = v.trim().parse::<f32>().ok(),
+                "Y" => y = v.trim().parse::<f32>().ok(),
+                _ => {}
+            }
+        }
+    }
+    Some((x?, y?))
 }
 
 fn screen_size() -> (u32, u32) {
