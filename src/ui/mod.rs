@@ -222,9 +222,10 @@ pub struct DiskHist {
 /// 历史数据（定长环形缓冲，固定内存）
 pub struct Histories {
     pub window: usize,
-    /// 每核总占用 / 内核占用
+    /// 每核总占用 / 内核占用 / 每核温度（°C）
     pub core_total: Vec<RingBuffer<f32>>,
     pub core_kernel: Vec<RingBuffer<f32>>,
+    pub core_temp: Vec<RingBuffer<f32>>,
     /// 全机总占用 / 内核占用
     pub cpu_total: RingBuffer<f32>,
     pub cpu_kernel: RingBuffer<f32>,
@@ -254,6 +255,7 @@ impl Histories {
             window,
             core_total: Vec::new(),
             core_kernel: Vec::new(),
+            core_temp: Vec::new(),
             cpu_total: RingBuffer::with_capacity(window),
             cpu_kernel: RingBuffer::with_capacity(window),
             cpu_temp_max: RingBuffer::with_capacity(window),
@@ -278,6 +280,9 @@ impl Histories {
                 .map(|_| RingBuffer::with_capacity(self.window))
                 .collect();
             self.core_kernel = (0..cores)
+                .map(|_| RingBuffer::with_capacity(self.window))
+                .collect();
+            self.core_temp = (0..cores)
                 .map(|_| RingBuffer::with_capacity(self.window))
                 .collect();
         }
@@ -804,6 +809,17 @@ impl App {
             .map(|p| p.value)
             .fold(0.0f64, f64::max);
         self.hist.cpu_temp_max.push(temp_max as f32);
+        // 每核温度历史：按核序对齐（温度点芯片实例号即核序），无该核温度则推 0，
+        // 供每核瓦片绘制独立温度虚线曲线
+        let core_temps = perf::cpu_core_temps_from_snap(&snap);
+        for (i, buf) in self.hist.core_temp.iter_mut().enumerate().take(cores) {
+            let t = core_temps
+                .iter()
+                .find(|(idx, _)| *idx as usize == i)
+                .map(|(_, v)| *v as f32)
+                .unwrap_or(0.0);
+            buf.push(t);
+        }
         self.hist
             .mem_used
             .push(snap.memory.used_bytes() as f32 / 1e9);

@@ -633,11 +633,15 @@ fn format_uptime(secs: f64) -> String {
 /// 3.0.0 只向 hwmon class 注册单实例，属性挂在平台设备目录，由 hwmon
 /// 扫描的平台兜底路径逐核读出）；Intel coretemp 为单芯片多 tempN，
 /// label 即 "Core N"。
-fn cpu_core_temps(app: &App) -> Vec<(u32, f64)> {
+pub(crate) fn cpu_core_temps(app: &App) -> Vec<(u32, f64)> {
+    cpu_core_temps_from_snap(&app.snap)
+}
+
+/// 从快照提取每核温度（与 UI 解耦，供历史采集与瓦片标注共用）
+pub(crate) fn cpu_core_temps_from_snap(snap: &crate::core::metric::Snapshot) -> Vec<(u32, f64)> {
     const CPU_TEMP_CHIPS: [&str; 4] = ["zhaoxin_cputemp", "coretemp", "k10temp", "zenpower"];
     const CPU_TEMP_LABELS: [&str; 5] = ["core", "cpu", "package", "tdie", "tctl"];
-    let mut temps: Vec<(u32, f64)> = app
-        .snap
+    let mut temps: Vec<(u32, f64)> = snap
         .sensors
         .points
         .iter()
@@ -699,7 +703,7 @@ fn cpu_detail(app: &App, summary: bool) -> iced::Element<'_, Message> {
     let graph_el: iced::Element<'_, Message> = if app.config.per_core {
         per_core_grid(app).into()
     } else {
-        let series = cpu_series(app, &app.hist.cpu_total, &app.hist.cpu_kernel, true);
+        let series = cpu_series(app, &app.hist.cpu_total, &app.hist.cpu_kernel, Some(&app.hist.cpu_temp_max));
         let graph = PlotGraph {
         border_override: None,
             series,
@@ -899,26 +903,25 @@ fn format_base_speed(app: &App) -> String {
 /// CPU 序列：总占用浅蓝面积；开启内核时间时叠加较深灰蓝面积（真实 Win10 语义）；
 /// 开启温度叠加时另画虚线温度曲线（y 轴口径：°C 直接落在 0-100 刻度上，
 /// 常温 40-90°C 占据下半轴，与利用率曲线视觉可分）。
-/// `with_temp=false`（每核瓦片）不画温度曲线：瓦片温度以右上角数值标注，
-/// 且 cpu_temp_max 是全机峰值，画在单核瓦片上语义错误。
+/// `temp` 为该图对应的温度历史：CPU 主图传全机峰值 `cpu_temp_max`，
+/// 每核瓦片传该核独立温度历史 `core_temp[idx]`，语义各自对应。
 fn cpu_series<'a>(
     app: &'a App,
     total: &'a RingBuffer<f32>,
     kernel: &'a RingBuffer<f32>,
-    with_temp: bool,
+    temp: Option<&'a RingBuffer<f32>>,
 ) -> Vec<PlotSeries<'a, f32>> {
     let mut series = vec![PlotSeries::new(
         total,
         theme::SERIES_CPU_TOTAL,
         theme::SERIES_CPU_FILL,
     )];
-    // 温度叠加：取历史峰值>0 才画（无温度源不画）
-    if with_temp
-        && app.config.show_cpu_temp
-        && app.hist.cpu_temp_max.iter().any(|t| *t > 0.0)
+    // 温度叠加：取该序列历史峰值>0 才画（无温度源不画）
+    if app.config.show_cpu_temp
+        && temp.is_some_and(|t| t.iter().any(|v| *v > 0.0))
     {
         series.push(PlotSeries {
-            values: &app.hist.cpu_temp_max,
+            values: temp.unwrap(),
             color: theme::SERIES_SENSOR_TEMP,
             fill: theme::SERIES_SENSOR_TEMP_FILL,
             base: None,
@@ -983,7 +986,7 @@ fn core_cell<'a>(
         String::new()
     };
 
-    let series = cpu_series(app, total_buf, kernel_buf, false);
+    let series = cpu_series(app, total_buf, kernel_buf, app.hist.core_temp.get(idx));
     let graph = PlotGraph {
         border_override: None,
         series,

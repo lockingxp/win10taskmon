@@ -401,7 +401,7 @@ fn detect_gpus_sysfs() -> Vec<GpuInfo> {
     }
     // 稳定排序：接显示器的卡在前（GPU 0），未接显示器的核显/独显排后；
     // 同组内维持 card 编号顺序。
-    out.sort_by(|a, b| b.0.cmp(&a.0));
+    out.sort_by_key(|(priority, _)| std::cmp::Reverse(*priority));
     out.into_iter().map(|(_, g)| g).collect()
 }
 
