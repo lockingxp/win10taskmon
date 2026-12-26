@@ -73,5 +73,9 @@ assets = [
     ["target/release/clipboard_panel", "usr/bin/", "755"],
     ["packaging/win10taskmon.desktop", "usr/share/applications/", "644"],
     ["packaging/icon.png", "usr/share/icons/hicolor/256x256/apps/win10taskmon.png", "644"],
+    ["packaging/icon_128.png", "usr/share/icons/hicolor/128x128/apps/win10taskmon.png", "644"],
+    ["packaging/icon_64.png", "usr/share/icons/hicolor/64x64/apps/win10taskmon.png", "644"],
+    ["packaging/icon_48.png", "usr/share/icons/hicolor/48x48/apps/win10taskmon.png", "644"],
+    ["packaging/icon_32.png", "usr/share/icons/hicolor/32x32/apps/win10taskmon.png", "644"],
     ["README.md", "usr/share/doc/win10taskmon/", "644"],
 ]

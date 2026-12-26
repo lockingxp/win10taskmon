@@ -6,6 +6,7 @@ Comment=统一系统监视器：任务管理器与硬件传感器（Win10 风格
 Comment[en]=Unified system monitor: task manager and hardware sensors (Win10 style)
 Exec=win10taskmon
 Icon=win10taskmon
+StartupWMClass=win10taskmon
 Categories=System;Utility;Monitor;
 Terminal=false
 StartupNotify=true
