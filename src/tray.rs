@@ -898,7 +898,7 @@ mod tests {
         let mut serial = 1u32;
         let sig = new_tooltip_signal(&mut serial);
         assert_eq!(sig[1], DBUS_SIGNAL);
-        assert!(sig.windows(11).any(|w| w == b"NewToolTip"));
+        assert!(sig.windows(10).any(|w| w == b"NewToolTip"));
     }
 
     #[test]

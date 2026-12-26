@@ -177,7 +177,6 @@ pub enum Message {
     MenuOpened(MenuKind),
     /// 关闭所有下拉菜单（点击菜单外区域）
     MenuClosed,
-    /// 光标在窗口内的实时位置（供右键菜单跟随光标定位）
     /// 刷新时间选择：None = 暂停，Some(毫秒) = 采样间隔
     RefreshRateSelected(Option<u64>),
     /// 文件 → 退出
@@ -1124,7 +1123,7 @@ impl App {
                 match a.top_tid {
                     Some(tid) => tformat!(
                         "核心 #{} 持续满载 {} 秒。线程实测归因：{} (PID {}) 的线程 TID {} 占用该核 {:.0}%（该进程共 {} 个活跃线程在此核）。正常多核高负荷已排除。",
-                        "Core #{} pinned for {} s. Thread-level attribution: thread TID {} of {} (PID {}) uses {:.0}% of this core ({} active threads of this process on it). Normal multi-core load excluded.",
+                        "Core #{} pinned for {} s. Thread-level attribution: {} (PID {}) thread TID {} uses {:.0}% of this core ({} active threads of this process on it). Normal multi-core load excluded.",
                         a.core + 1,
                         a.seconds,
                         a.proc_name,
@@ -1153,7 +1152,7 @@ impl App {
                     a.pid.unwrap_or(0)
                 )
             };
-            self.notify_critical(&t("核心独占告警", "Core pinned alert"), &body);
+            self.notify_critical(t("核心独占告警", "Core pinned alert"), &body);
             self.spin_banner = Some(SpinBanner {
                 body,
                 pid: a.pid,

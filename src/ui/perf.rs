@@ -804,6 +804,7 @@ pub(crate) fn cpu_core_temps_from_snap(snap: &crate::core::metric::Snapshot) -> 
 /// - `hwmon3.zhaoxin_cputemp.temp1` → 3（首段 hwmonN 的 N，多实例 hwmon 布局）
 /// - `hwmon0.coretemp.temp1` → 0（Intel 单芯片多 tempN 时实例号退化为 0，
 ///   此时按 hwmon 序排序即可）
+///
 /// 从传感器 label 提取 "Core N" 的 N（大小写不敏感，label 已转小写）
 fn label_core_index(label: &str) -> Option<u32> {
     let rest = label.trim().strip_prefix("core")?.trim_start();

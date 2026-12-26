@@ -154,7 +154,7 @@ pub fn render_cpu_icon(cpu_pct: f32, size: u32) -> Bitmap {
     let ox = (s - draw_w) / 2;
     // 真机 16×16 槽位内 12×13 图标上留白 2px、下留白 1px（整体偏下 1px），
     // 而非完全居中；+1 再整除即复现该偏移。
-    let oy = (s - draw_h + 1) / 2;
+    let oy = (s - draw_h).div_ceil(2);
 
     for y in oy..oy + draw_h {
         for x in ox..ox + draw_w {
@@ -170,7 +170,7 @@ pub fn render_cpu_icon(cpu_pct: f32, size: u32) -> Bitmap {
                 let iy = cy - 1;
                 if iy >= empty_h {
                     main
-                } else if ix % 2 == 0 && iy % 2 == 0 {
+                } else if (ix & 1) == 0 && (iy & 1) == 0 {
                     palette::EMPTY_DOT
                 } else {
                     palette::EMPTY_BASE
