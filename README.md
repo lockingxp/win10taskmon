@@ -36,6 +36,16 @@ cargo test                   # 单元测试
 cargo clippy -- -D warnings  # 静态检查
 ```
 
+### Linux 目标机回归（`ui-polish` 分支必跑）
+
+`ui-polish` 分支按 `cfg(unix)` / `cfg(windows)` 拆分了平台分层，Windows 侧仅用于本机外观预览；完整单元测试与 release 产物需在 Linux 目标机执行：
+
+```bash
+cd win10taskmon
+cargo test --target x86_64-unknown-linux-gnu
+cargo build --release --target x86_64-unknown-linux-gnu
+```
+
 依赖（均为纯 Rust，无系统库编译依赖）：
 
 | crate | 许可证 | 用途 |
