@@ -15,7 +15,13 @@
 //! - [`monitor`]：X11 事件线程（采集 + 热键 + 粘回服务）；
 //! - [`panel`]：`clipboard_panel` 独立进程（iced 无边框面板）。
 
+#[cfg(unix)]
 pub mod monitor;
+/// Windows 外观预览：无 X11 采集线程，仅提供空实现（面板由独立进程手动启动）
+#[cfg(windows)]
+#[path = "monitor_win.rs"]
+pub mod monitor;
+
 pub mod panel;
 
 use crate::i18n::t;

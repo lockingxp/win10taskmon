@@ -48,6 +48,7 @@ impl Group {
 }
 
 /// 当前用户 uid（一次读取）
+#[cfg(unix)]
 fn current_uid() -> Option<u32> {
     static UID: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     *UID.get_or_init(|| {
@@ -60,6 +61,12 @@ fn current_uid() -> Option<u32> {
                     .and_then(|v| v.parse::<u32>().ok())
             })
     })
+}
+
+/// Windows 外观预览：与 winmock 进程表的当前用户 uid 对齐
+#[cfg(not(unix))]
+fn current_uid() -> Option<u32> {
+    Some(1000)
 }
 
 fn group_of(p: &ProcessRow) -> Group {

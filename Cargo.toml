@@ -12,24 +12,40 @@ readme = "README.md"
 # 说明：iced 0.14.0 稳定版的软件渲染器为 tiny-skia；vello-cpu 仅存在于未发布的
 # 0.15-dev（master）。任务书要求"按最新实际配置实施"，故锁定稳定版 tiny-skia，
 # 同样满足"纯软件光栅化、绕开 OpenGL 限制"的硬约束。
+# x11/wayland 窗口后端仅在 unix 目标追加（见下方 target 表）；Windows 预览构建
+# 使用 iced 自带的 win32 后端。
 iced = { version = "0.14.0", default-features = false, features = [
     "tiny-skia",
-    "x11",
-    "wayland",
     "canvas",
     "svg",
     "image",
     "thread-pool",
 ] }
-# /proc/stat 每核 CPU 时间（user/nice/system/idle/iowait/irq/softirq/steal）
-procfs = "0.18.0"
 # 采样循环的异步延时（thread-pool 后端无内置定时器）
 futures-timer = "3.0"
+
+# ---- Linux（正式目标）：/proc、/sys、X11、D-Bus 采集与热键 ----
+[target.'cfg(unix)'.dependencies]
+iced = { version = "0.14.0", default-features = false, features = ["x11", "wayland"] }
+# /proc/stat 每核 CPU 时间（user/nice/system/idle/iowait/irq/softirq/steal）
+procfs = "0.18.0"
 # 结束进程（SIGTERM/SIGKILL），复用依赖树中已有的 libc
 libc = "0.2"
 # 剪贴板子模块：X11 协议客户端（采集 CLIPBOARD selection + Super+V 热键 +
-# 粘回时充当 selection owner）；iced x11/wayland 特性已传递引入本 crate
+# 粘回时充当 selection owner）
 x11rb = "0.13"
+
+# ---- Windows（仅本机外观预览）：Win32 光标/屏幕/按键查询 ----
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+] }
 
 [profile.release]
 opt-level = "s"
