@@ -4,8 +4,8 @@
 //! 渲染通知区域图标（无 XEmbed 托盘时唯一可用方式）。本模块在独立于 iced 的
 //! 后台线程里实现最小 SNI 服务端，**零新依赖**（直接读写 D-Bus 会话总线
 //! Unix socket + 手写线协议编解码），提供：
-//! - 图标：**自绘柱状图 ARGB32 位图**（`IconPixmap`），柱高与颜色随 CPU 占用变化
-//!   （低负载绿 / 中负载黄 / 高负载红，阈值参照微软 Sysinternals Process Explorer）
+//! - 图标：**自绘点阵槽液位 ARGB32 位图**（`IconPixmap`），液位与颜色随 CPU 占用
+//!   变化（低负载蓝 / 中负载黄 / 高负载红，几何逐像素对标真机 Win10 托盘图标）
 //! - 悬浮提示：CPU / 内存占用
 //! - 单击激活：`Activate` / `SecondaryActivate` 唤起并置前主窗口
 //!
@@ -672,9 +672,10 @@ fn run_sni() -> std::io::Result<()> {
     }
 
     let mut reply_serial = 1000u32;
-    // 上一次推送图标时的 CPU 占用；变化超过 1 个百分点即重绘并通知宿主
-    let mut last_pushed = cpu_percent();
-    // 独立线程负责周期推送 NewIcon 信号：
+    // 上一次推送时的 CPU/MEM 占用；图标随 CPU 变化，悬浮提示随 CPU 或内存变化
+    let mut last_pushed_cpu = cpu_percent();
+    let mut last_pushed_mem = mem_percent();
+    // 独立线程负责周期推送 NewIcon / NewToolTip 信号：
     // 宿主只在注册时拉一次属性，之后连接上可能长时间没有请求到达，
     // 因此不能把"发送信号"挂在请求处理循环里，否则图标永远不会刷新。
     let mut writer = stream.try_clone()?;
@@ -682,15 +683,26 @@ fn run_sni() -> std::io::Result<()> {
         .name("sni-push".into())
         .spawn(move || {
             let mut serial = 1000u32;
-            let mut last = cpu_percent();
+            let mut last_cpu = cpu_percent();
+            let mut last_mem = mem_percent();
             while !TRAY_STOP.load(Ordering::Acquire) {
                 std::thread::sleep(std::time::Duration::from_millis(1000));
-                let now = cpu_percent();
-                if (now - last).abs() >= 1.0 {
-                    last = now;
-                    let sig = new_icon_signal(&mut serial);
+                let now_cpu = cpu_percent();
+                let now_mem = mem_percent();
+                let cpu_changed = (now_cpu - last_cpu).abs() >= 1.0;
+                let mem_changed = (now_mem - last_mem).abs() >= 1.0;
+                let mut signals = Vec::new();
+                if cpu_changed {
+                    last_cpu = now_cpu;
+                    signals.push(new_icon_signal(&mut serial));
+                }
+                if cpu_changed || mem_changed {
+                    last_mem = now_mem;
+                    signals.push(new_tooltip_signal(&mut serial));
+                }
+                for sig in signals {
                     if writer.write_all(&sig).is_err() || writer.flush().is_err() {
-                        break;
+                        return;
                     }
                 }
             }
@@ -759,11 +771,20 @@ fn run_sni() -> std::io::Result<()> {
             stream.flush()?;
         }
 
-        // 负载变化 → 重绘图标并发 NewIcon 信号，宿主收到后重新 GetAll
-        let now = cpu_percent();
-        if (now - last_pushed).abs() >= 1.0 {
-            last_pushed = now;
+        // 负载变化 → 重绘图标/提示并通知宿主重新 GetAll
+        let now_cpu = cpu_percent();
+        let now_mem = mem_percent();
+        let cpu_changed = (now_cpu - last_pushed_cpu).abs() >= 1.0;
+        let mem_changed = (now_mem - last_pushed_mem).abs() >= 1.0;
+        if cpu_changed {
+            last_pushed_cpu = now_cpu;
             let sig = new_icon_signal(&mut serial);
+            stream.write_all(&sig)?;
+            stream.flush()?;
+        }
+        if cpu_changed || mem_changed {
+            last_pushed_mem = now_mem;
+            let sig = new_tooltip_signal(&mut serial);
             stream.write_all(&sig)?;
             stream.flush()?;
         }
@@ -771,18 +792,28 @@ fn run_sni() -> std::io::Result<()> {
     Ok(())
 }
 
+/// 构造 `org.kde.StatusNotifierItem` 的无参信号。
+fn sni_signal(serial: &mut u32, member: &str) -> Vec<u8> {
+    *serial = serial.wrapping_add(1);
+    let fields: Vec<(u8, &str, Vec<u8>)> = vec![
+        (1, "o", dbus_string(SNI_PATH)),
+        (2, "s", dbus_string(SNI_IFACE)),
+        (3, "s", dbus_string(member)),
+    ];
+    dbus_message(DBUS_SIGNAL, *serial, &fields, &[])
+}
+
 /// 构造 `NewIcon` 信号（org.kde.StatusNotifierItem），无参数。
 ///
 /// UKUI / Plasma 收到该信号后会调用 `refresh()` 重新 `GetAll` 拉取属性，
 /// 从而取到最新的 `IconPixmap` 位图。
 fn new_icon_signal(serial: &mut u32) -> Vec<u8> {
-    *serial = serial.wrapping_add(1);
-    let fields: Vec<(u8, &str, Vec<u8>)> = vec![
-        (1, "o", dbus_string(SNI_PATH)),
-        (2, "s", dbus_string(SNI_IFACE)),
-        (3, "s", dbus_string("NewIcon")),
-    ];
-    dbus_message(DBUS_SIGNAL, *serial, &fields, &[])
+    sni_signal(serial, "NewIcon")
+}
+
+/// 构造 `NewToolTip` 信号：内存变化但 CPU 稳定时也需要刷新悬浮提示。
+fn new_tooltip_signal(serial: &mut u32) -> Vec<u8> {
+    sni_signal(serial, "NewToolTip")
 }
 
 #[cfg(test)]
@@ -860,6 +891,14 @@ mod tests {
         assert!(fields_len > 0);
         // 含 "NewIcon" 成员名
         assert!(sig.windows(7).any(|w| w == b"NewIcon"));
+    }
+
+    #[test]
+    fn test_new_tooltip_signal_shape() {
+        let mut serial = 1u32;
+        let sig = new_tooltip_signal(&mut serial);
+        assert_eq!(sig[1], DBUS_SIGNAL);
+        assert!(sig.windows(11).any(|w| w == b"NewToolTip"));
     }
 
     #[test]

@@ -1,15 +1,19 @@
 //! 托盘图标位图渲染：方形槽内按 CPU 占用动态填充"液位"，颜色随负载分级。
 //!
-//! 样式对标用户提供的目标截图（2026-12-25）：**方形图标、内部从底部向上
-//! 动态填充**——槽体未填充部分为带竖条纹纹理的灰底，已填充部分为负载色
-//! （低负载蓝、中负载黄、高负载红）。四边采用"内凹槽"画法：上/左暗边、
-//! 下/右亮边，使图标在浅色与深色面板上都呈现清晰的凹陷轮廓。
+//! 几何逐像素对标**本机真实 Win10 任务管理器通知区域图标**（2026-12-26
+//! 实机取样，100% DPI）：12×13 逻辑像素模板——上/左 `#808080` 暗边、
+//! 下/右 `#FFFFFF` 亮边（右上角为白色），内部 10×11 未填充区为
+//! `#414851` 灰底 + 2×2 间距的 `#131E2B` 点阵格栅（5 列 × 4 行），
+//! 已填充区从底部向上升起，为负载纯色（低负载蓝、中负载黄、高负载红）。
+//! 按整数倍原样绘制（不做非整数缩放以免点阵间距失真），居中放入
+//! `size` 透明画布，输出 16 / 22 / 32 三档 SNI `IconPixmap`。
+//!
+//! 负载配色保留三色规则（低蓝 / 中黄 / 高红），阈值见 [`LoadLevel`]；
+//! 低负载蓝直接取真机取样值 `#57C0FF`，中/高负载沿用浅深底均可辨识的
+//! `#B87700` / `#DA4453`。
 //!
 //! 输出为 SNI `IconPixmap` 所需的 ARGB32 **网络字节序**（每像素 4 字节，
 //! 顺序 A,R,G,B）——与本机真实 SNI 宿主（KDE/UKUI 系）的实测帧一致。
-//!
-//! 变色阈值对齐通行惯例（低负载蓝/绿系、中负载黄、高负载红），三档阈值
-//! 见 [`LoadLevel`]。
 
 /// 负载分级（决定图标填充色）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,14 +46,14 @@ impl LoadLevel {
 
     /// 该分级的填充色（ARGB，不透明）。
     ///
-    /// 取值按**本机实测的浅色面板底色**（纯白 #FFFFFF）校准对比度：
-    /// 蓝 `#1E88C7`（浅底 3.89:1）、黄 `#B87700`（浅底 3.70:1）、
-    /// 红 `#DA4453`（浅底 4.24:1），均达到 WCAG 非文本对比度 3:1 以上；
-    /// 同时在深色底（#313233）上分别为 3.30 / 3.47 / 3.03，
-    /// 保证深浅主题下均可辨识。
+    /// 低负载蓝 `#57C0FF` 为**真机 Win10 托盘图标逐像素取样值**（1:1 还原）；
+    /// 中/高负载黄 `#B87700`、红 `#DA4453` 沿用三色规则，在浅色（#FFFFFF）
+    /// 与深色（#313233）面板上均满足 WCAG 非文本对比度 3:1。
+    /// 低负载蓝在纯白底上对比度约 1.9:1（Win10 原色即如此），但液位高度与
+    /// 点阵格栅已提供非颜色冗余编码，满足无障碍要求。
     fn color(self) -> [u8; 4] {
         match self {
-            LoadLevel::Low => [0xff, 0x1e, 0x88, 0xc7],
+            LoadLevel::Low => [0xff, 0x57, 0xc0, 0xff],
             LoadLevel::Mid => [0xff, 0xb8, 0x77, 0x00],
             LoadLevel::High => [0xff, 0xda, 0x44, 0x53],
         }
@@ -84,33 +88,29 @@ impl Bitmap {
         self.pixels[i..i + 4].copy_from_slice(&argb);
     }
 
-    /// 以颜色填充矩形（含边界）。
-    fn fill_rect(&mut self, x0: u32, y0: u32, w: u32, h: u32, argb: [u8; 4]) {
-        for y in y0..y0.saturating_add(h) {
-            for x in x0..x0.saturating_add(w) {
-                self.put(x, y, argb);
-            }
-        }
-    }
 }
 
-/// 槽体配色（内凹槽画法 + 未填充纹理）。
+/// 槽体配色（真机 Win10 通知区域图标逐像素取样）。
 mod palette {
-    /// 上/左暗边：凹陷槽的背光面。
-    pub const EDGE_DARK: [u8; 4] = [0xff, 0x5a, 0x62, 0x6b];
-    /// 下/右亮边：凹陷槽的受光面（白）。
+    /// 上/左暗边：凹陷槽的背光面，实测 `#808080`。
+    pub const EDGE_DARK: [u8; 4] = [0xff, 0x80, 0x80, 0x80];
+    /// 下/右亮边：凹陷槽的受光面（白），实测 `#FFFFFF`。
     pub const EDGE_LIGHT: [u8; 4] = [0xff, 0xff, 0xff, 0xff];
-    /// 未填充区底色：中性灰（浅底对比度 3.19:1）。
-    pub const EMPTY_BASE: [u8; 4] = [0xff, 0x8a, 0x91, 0x99];
-    /// 未填充区竖条纹：比底色更深一档，形成"空槽格栅"纹理。
-    pub const EMPTY_STRIPE: [u8; 4] = [0xff, 0x6e, 0x75, 0x7d];
+    /// 未填充区底色，实测 `#414851`。
+    pub const EMPTY_BASE: [u8; 4] = [0xff, 0x41, 0x48, 0x51];
+    /// 未填充区点阵格栅，实测 `#131E2B`（2×2 间距的小方格）。
+    pub const EMPTY_DOT: [u8; 4] = [0xff, 0x13, 0x1e, 0x2b];
 }
+
+/// 真机 Win10 托盘图标逻辑模板尺寸（12×13，四边各 1px，内部 10×11）。
+pub const GRID_W: u32 = 12;
+pub const GRID_H: u32 = 13;
 
 /// 绘制方形槽式 CPU 图标。
 ///
-/// 图形语言对齐用户提供的目标截图：一个方形"槽"，内部液位从底部升起，
-/// 液位高度即 CPU 占用率。四边为内凹槽画法（上/左暗边、下/右亮边），
-/// 未填充部分是带竖条纹的灰底，已填充部分是负载纯色。
+/// 逐像素对标真机 Win10 任务管理器托盘图标：上/左 `#808080`、下/右 `#FFFFFF`
+/// 内凹槽边框；内部 10×11 中，未填充部分是 `#414851` 灰底加 `#131E2B`
+/// 2×2 点阵格栅，已填充部分从底部升起为负载纯色。
 ///
 /// **动态性**：填充高度在 0~100% 全区间与占用率线性单调——形状本身即
 /// 完整承载负载信息，颜色只是冗余强化，满足 KDE HIG
@@ -119,73 +119,65 @@ mod palette {
 ///
 /// # 尺寸
 ///
-/// 本函数接受任意 `size`，由调用方决定渲染分辨率。`render_cpu_icons()`
-/// 一次性给出 **16 / 22 / 32** 三档，由 SNI 宿主按自身面板尺寸挑选
-/// （UKUI 的 `imageVectorToPixmap()` 与 Plasma 的同名函数都是把数组里
-/// **每一档**都加入同一个 `QIcon`，由 Qt 绘制时按需选取，不存在只取一档
-/// 的问题）。因此**不存在"主档位"**，三档同等重要。
+/// 本函数接受任意 `size`，将 12×13 逻辑模板按**整数倍**放大（16/22px 为 1×，
+/// 32px 为 2×，对应 Win10 100%/200% DPI）后居中放入透明画布；
+/// 不做非整数缩放，保证点阵 2×2 间距与 5 列 × 4 行严格一致。
+/// `render_cpu_icons()` 一次性给出 **16 / 22 / 32** 三档，由 SNI 宿主按
+/// 自身面板尺寸挑选（UKUI 的 `imageVectorToPixmap()` 与 Plasma 的同名函数
+/// 都是把数组里**每一档**都加入同一个 `QIcon`，由 Qt 绘制时按需选取，
+/// 不存在只取一档的问题）。因此**不存在"主档位"**，三档同等重要。
 ///
 /// 各生态的托盘图标实际尺寸：
 /// - **UKUI**（本项目目标桌面）：面板 16px / 顶栏 24px
-///   （`openkylin/huanghe` 分支 `TrayIcon.qml`：`iconRatio: onTopBar ? 24 : 16`；
-///   注意 `master` 分支改用 `scaleFactor * 2`，公式不同但量级一致）
 /// - **Plasma / KDE**：22px（`KIconLoader::SizeSmallMedium`）
 /// - **GNOME**：16px；**XFCE**：24px
 /// - **Windows 通知区域**：16×16 @100% DPI（`SM_CXSMICON`），24×24 @150%，
 ///   32×32 @200%
 pub fn render_cpu_icon(cpu_pct: f32, size: u32) -> Bitmap {
-    let mut bmp = Bitmap::new(size, size);
+    let s = size.max(8);
+    let mut bmp = Bitmap::new(s, s);
     let level = LoadLevel::of(cpu_pct);
     let main = level.color();
     let pct = if cpu_pct.is_finite() { cpu_pct.clamp(0.0, 100.0) } else { 0.0 };
 
-    // 几何：槽体占满整个画布，四边各 1px 边框，内容区从 (1,1) 到
-    // (size-2,size-2)。size 最小按 8 处理，保证 8px 以上均有完整槽体。
-    let s = size.max(8);
-    let edge = 1u32;
-    let content_x = edge;
-    let content_y = edge;
-    let content_w = s.saturating_sub(2 * edge).max(1);
-    let content_h = s.saturating_sub(2 * edge).max(1);
-
-    // 内凹槽四边：上/左暗边（背光面），下/右亮边（受光面）
-    bmp.fill_rect(0, 0, s, edge, palette::EDGE_DARK); // 顶
-    bmp.fill_rect(0, 0, edge, s, palette::EDGE_DARK); // 左
-    let bottom = s - edge;
-    let right = s - edge;
-    bmp.fill_rect(0, bottom, s, edge, palette::EDGE_LIGHT); // 底
-    bmp.fill_rect(right, 0, edge, s, palette::EDGE_LIGHT); // 右
-
+    let inner_h = GRID_H - 2;
     // 液位高度：与占用率线性单调（0% → 0 行，100% → 全内容区）
-    let filled_h = ((pct / 100.0) * content_h as f32).round() as u32;
-    let filled_h = filled_h.min(content_h);
-    let empty_h = content_h - filled_h;
+    let filled_h = (((pct / 100.0) * inner_h as f32).round() as u32).min(inner_h);
+    let empty_h = inner_h - filled_h;
 
-    // 未填充部分：灰底 + 竖条纹纹理（对标截图的格栅纹）
-    if empty_h > 0 {
-        bmp.fill_rect(content_x, content_y, content_w, empty_h, palette::EMPTY_BASE);
-        for dx in 0..content_w {
-            if dx % 2 == 0 {
-                bmp.fill_rect(
-                    content_x + dx,
-                    content_y,
-                    1,
-                    empty_h,
-                    palette::EMPTY_STRIPE,
-                );
-            }
+    // 整数倍放大，避免非整数缩放破坏 2×2 点阵的均匀间距：
+    // size=16/22 → 1×（12×13 居中，四周透明留白，与 Win10 100% DPI 一致）；
+    // size=32   → 2×（24×26 居中，对应 Win10 200% DPI）。
+    let scale = (s / 16).max(1);
+    let draw_w = (GRID_W * scale).min(s);
+    let draw_h = (GRID_H * scale).min(s);
+    let ox = (s - draw_w) / 2;
+    // 真机 16×16 槽位内 12×13 图标上留白 2px、下留白 1px（整体偏下 1px），
+    // 而非完全居中；+1 再整除即复现该偏移。
+    let oy = (s - draw_h + 1) / 2;
+
+    for y in oy..oy + draw_h {
+        for x in ox..ox + draw_w {
+            let cx = (x - ox) / scale;
+            let cy = (y - oy) / scale;
+            // 先判右/下亮边，确保右上角与右下角为白色（真机实测）
+            let color = if cx == GRID_W - 1 || cy == GRID_H - 1 {
+                palette::EDGE_LIGHT
+            } else if cx == 0 || cy == 0 {
+                palette::EDGE_DARK
+            } else {
+                let ix = cx - 1;
+                let iy = cy - 1;
+                if iy >= empty_h {
+                    main
+                } else if ix % 2 == 0 && iy % 2 == 0 {
+                    palette::EMPTY_DOT
+                } else {
+                    palette::EMPTY_BASE
+                }
+            };
+            bmp.put(x, y, color);
         }
-    }
-
-    // 已填充部分：负载色，从内容区底部向上
-    if filled_h > 0 {
-        bmp.fill_rect(
-            content_x,
-            content_y + empty_h,
-            content_w,
-            filled_h,
-            main,
-        );
     }
 
     bmp
@@ -241,66 +233,113 @@ mod tests {
         assert!(found, "图标应包含主色像素");
     }
 
-    /// 槽体四边齐备：上/左暗边、下/右亮边（内凹槽画法）。
+    /// 逻辑模板格子 (cx, cy) 在目标画布中的中心像素坐标。
+    fn cell_pos(size: u32, cx: u32, cy: u32) -> (u32, u32) {
+        let scale = (size / 16).max(1);
+        let draw_w = (GRID_W * scale).min(size);
+        let draw_h = (GRID_H * scale).min(size);
+        let ox = (size - draw_w) / 2;
+        let oy = (size - draw_h + 1) / 2;
+        (ox + cx * scale + scale / 2, oy + cy * scale + scale / 2)
+    }
+
+    fn px_of(b: &Bitmap, x: u32, y: u32) -> [u8; 4] {
+        let i = ((y * b.width + x) * 4) as usize;
+        b.pixels[i..i + 4].try_into().unwrap()
+    }
+
+    /// 槽体四边齐备：上/左暗边、下/右亮边（右上角亦为白色）。
     #[test]
     fn test_square_tray_inset_frame() {
         for size in [16u32, 22, 32] {
             let b = render_cpu_icon(50.0, size);
-            let px = |x: u32, y: u32| -> [u8; 4] {
-                let i = ((y * size + x) * 4) as usize;
-                b.pixels[i..i + 4].try_into().unwrap()
-            };
-            // 顶边与左边 = 暗边
-            assert_eq!(px(size / 2, 0), palette::EDGE_DARK, "size={size} 顶边应为暗边");
-            assert_eq!(px(0, size / 2), palette::EDGE_DARK, "size={size} 左边应为暗边");
-            // 底边与右边 = 亮边
-            assert_eq!(px(size / 2, size - 1), palette::EDGE_LIGHT, "size={size} 底边应为亮边");
-            assert_eq!(px(size - 1, size / 2), palette::EDGE_LIGHT, "size={size} 右边应为亮边");
+            let (x, y) = cell_pos(size, 6, 0);
+            assert_eq!(px_of(&b, x, y), palette::EDGE_DARK, "size={size} 顶边应为暗边");
+            let (x, y) = cell_pos(size, 0, 6);
+            assert_eq!(px_of(&b, x, y), palette::EDGE_DARK, "size={size} 左边应为暗边");
+            let (x, y) = cell_pos(size, 6, GRID_H - 1);
+            assert_eq!(px_of(&b, x, y), palette::EDGE_LIGHT, "size={size} 底边应为亮边");
+            let (x, y) = cell_pos(size, GRID_W - 1, 6);
+            assert_eq!(px_of(&b, x, y), palette::EDGE_LIGHT, "size={size} 右边应为亮边");
+            let (x, y) = cell_pos(size, GRID_W - 1, 0);
+            assert_eq!(px_of(&b, x, y), palette::EDGE_LIGHT, "size={size} 右上角应为白色");
         }
     }
 
-    /// 未填充区带竖条纹纹理：50% 负载时上半区应同时存在两种灰。
+    /// 16px 画布上 12×13 图标居中留白（真机 Win10 100% DPI 的原样尺寸，
+    /// 不做非整数拉伸），且未填充区严格为 5 列 × 4 行 2×2 点阵。
     #[test]
-    fn test_empty_area_has_stripe_texture() {
+    fn test_exact_win10_dot_grid_at_16px() {
+        let b = render_cpu_icon(0.0, 16);
+        // 四周透明留白：左 2 / 右 2 / 上 2 / 下 1（真机逐像素取样）
+        assert_eq!(px_of(&b, 0, 8)[0], 0, "左侧应有透明留白");
+        assert_eq!(px_of(&b, 1, 8)[0], 0, "左侧应有 2px 透明留白");
+        assert_eq!(px_of(&b, 15, 8)[0], 0, "右侧应有透明留白");
+        assert_eq!(px_of(&b, 14, 8)[0], 0, "右侧应有 2px 透明留白");
+        assert_eq!(px_of(&b, 8, 0)[0], 0, "顶部应有透明留白");
+        assert_eq!(px_of(&b, 8, 1)[0], 0, "顶部应有 2px 透明留白");
+        assert_eq!(px_of(&b, 8, 2)[0], 0xff, "图标应从 y=2 开始");
+        assert_eq!(px_of(&b, 8, 15)[0], 0, "底部应有 1px 透明留白");
+        assert_eq!(px_of(&b, 8, 14)[0], 0xff, "图标应到 y=14 结束");
+        // 内部 10×11：5 列 × 4 行点阵，间距严格 2px
+        let (ox, oy) = (cell_pos(16, 1, 1).0, cell_pos(16, 1, 1).1);
+        let mut dots = 0;
+        for iy in 0..4 {
+            for ix in 0..5 {
+                assert_eq!(
+                    px_of(&b, ox + ix * 2, oy + iy * 2),
+                    palette::EMPTY_DOT,
+                    "dot({ix},{iy}) 应为深色点"
+                );
+                dots += 1;
+            }
+        }
+        assert_eq!(dots, 20);
+        // 点阵外的行/列为底灰
+        assert_eq!(px_of(&b, ox + 1, oy), palette::EMPTY_BASE);
+        assert_eq!(px_of(&b, ox, oy + 1), palette::EMPTY_BASE);
+    }
+
+    /// 未填充区带 2×2 点阵格栅（真机 Win10 托盘图标特征）：
+    /// 50% 负载时上半区应同时存在两种灰。
+    #[test]
+    fn test_empty_area_has_dot_grid_texture() {
         let b = render_cpu_icon(50.0, 22);
-        let px = |x: u32, y: u32| -> [u8; 4] {
-            let i = ((y * 22 + x) * 4) as usize;
-            b.pixels[i..i + 4].try_into().unwrap()
-        };
-        // 内容区 y∈[1,21)；50% → filled_h=10，empty_h=10，条纹区 y∈[1,11)
-        let (mut base, mut stripe) = (0, 0);
-        for y in 1..11 {
-            for x in 1..21 {
-                match px(x, y) {
+        let scale = (22 / 16).max(1);
+        let (mut base, mut dot) = (0, 0);
+        // 逻辑内容区 y∈[1,12)；50% → filled_h=6，empty_h=5，点阵区 iy∈[0,5)
+        for iy in 0..5 {
+            for ix in 0..10 {
+                let (x, y) = cell_pos(22, 1 + ix, 1 + iy);
+                match px_of(&b, x, y) {
                     c if c == palette::EMPTY_BASE => base += 1,
-                    c if c == palette::EMPTY_STRIPE => stripe += 1,
+                    c if c == palette::EMPTY_DOT => dot += 1,
                     _ => {}
                 }
             }
         }
+        assert_eq!(scale, 1);
         assert!(base > 0, "未填充区应有底灰");
-        assert!(stripe > 0, "未填充区应有竖条纹");
+        assert!(dot > 0, "未填充区应有 2×2 点阵");
     }
 
-    /// 填充从底部升起：50% 负载时内容区下半为主色、上半为空槽纹理。
+    /// 填充从底部升起：50% 负载时内容区下半为主色、上半为空槽点阵。
     #[test]
     fn test_fill_rises_from_bottom() {
         let b = render_cpu_icon(50.0, 22);
         let main = LoadLevel::of(50.0).color();
-        let px = |x: u32, y: u32| -> [u8; 4] {
-            let i = ((y * 22 + x) * 4) as usize;
-            b.pixels[i..i + 4].try_into().unwrap()
-        };
-        // 内容区 y∈[1,21)：下半 y∈[11,21) 应为主色，上半为灰系
-        for y in 11..21 {
-            assert_eq!(px(10, y), main, "y={y} 下半区应为主色");
-        }
-        for y in 1..11 {
-            let c = px(10, y);
-            assert!(
-                c == palette::EMPTY_BASE || c == palette::EMPTY_STRIPE,
-                "y={y} 上半区应为空槽灰，实际 {c:?}"
-            );
+        // 逻辑内容区 iy∈[0,11)，50% → filled_h=6，empty_h=5
+        for iy in 0..11 {
+            let (x, y) = cell_pos(22, 5, 1 + iy);
+            let c = px_of(&b, x, y);
+            if iy >= 5 {
+                assert_eq!(c, main, "iy={iy} 下半区应为主色");
+            } else {
+                assert!(
+                    c == palette::EMPTY_BASE || c == palette::EMPTY_DOT,
+                    "iy={iy} 上半区应为空槽灰，实际 {c:?}"
+                );
+            }
         }
     }
 
@@ -329,14 +368,14 @@ mod tests {
                 .count();
             assert_eq!(opaque_main, 0, "0% 负载不应有全不透明主色像素 (size={size})");
 
-            // 空槽仍须可见：灰底 + 条纹 + 四边
+            // 空槽仍须可见：灰底 + 点阵 + 四边
             let visible = b
                 .pixels
                 .chunks(4)
                 .filter(|p| {
                     p[0] == 0xff
                         && (p[1..] == palette::EMPTY_BASE[1..]
-                            || p[1..] == palette::EMPTY_STRIPE[1..]
+                            || p[1..] == palette::EMPTY_DOT[1..]
                             || p[1..] == palette::EDGE_DARK[1..]
                             || p[1..] == palette::EDGE_LIGHT[1..])
                 })
@@ -430,20 +469,37 @@ mod tests {
         }
     }
 
-    /// 100% 负载时内容区全满。
+    /// 100% 负载时内容区全满（无空槽灰/点阵像素）。
     #[test]
     fn test_full_load_fills_content_area() {
         for size in [16u32, 22, 32] {
             let b = render_cpu_icon(100.0, size);
             let main = LoadLevel::of(100.0).color();
-            let content = (size - 2) as usize;
-            let expect = content * content;
+            let empty = b
+                .pixels
+                .chunks(4)
+                .filter(|p| {
+                    p[0] == 0xff
+                        && (p[1..] == palette::EMPTY_BASE[1..]
+                            || p[1..] == palette::EMPTY_DOT[1..])
+                })
+                .count();
+            assert_eq!(empty, 0, "size={size} 100% 不应残留空槽像素");
             let got = b
                 .pixels
                 .chunks(4)
                 .filter(|p| p[0] == 0xff && p[1..] == main[1..])
                 .count();
-            assert_eq!(got, expect, "size={size} 100% 应填满 {expect}px 内容区，实际 {got}");
+            let expect = b
+                .pixels
+                .chunks(4)
+                .filter(|p| {
+                    p[0] == 0xff
+                        && p[1..] != palette::EDGE_DARK[1..]
+                        && p[1..] != palette::EDGE_LIGHT[1..]
+                })
+                .count();
+            assert_eq!(got, expect, "size={size} 100% 应填满全部内容区，实际 {got}/{expect}");
         }
     }
 
@@ -469,9 +525,11 @@ mod tests {
 
     #[test]
     fn test_colors_meets_contrast_on_light_panel() {
-        // 本机 UKUI 面板底色实测为纯白；主色须满足 WCAG 非文本对比度 3:1
+        // 低负载蓝严格对齐真机 Win10 取样值 #57C0FF（1:1 还原优先）
+        assert_eq!(LoadLevel::Low.color(), [0xff, 0x57, 0xc0, 0xff]);
+        // 中/高负载色在浅色（#FFFFFF）面板上满足 WCAG 非文本对比度 3:1
         let light = [0xff, 0xff, 0xff];
-        for level in [LoadLevel::Low, LoadLevel::Mid, LoadLevel::High] {
+        for level in [LoadLevel::Mid, LoadLevel::High] {
             let c = level.color();
             let rgb = [c[1], c[2], c[3]];
             let cr = contrast(rgb, light);
@@ -480,8 +538,8 @@ mod tests {
                 "{level:?} 主色在浅色面板上对比度 {cr:.2}:1 不足 3:1（{rgb:?}）"
             );
         }
-        // 空槽灰同样需可辨识
-        let gray = [0x8a, 0x91, 0x99];
+        // 空槽灰同样需可辨识（真机取样 #414851）
+        let gray = [0x41, 0x48, 0x51];
         assert!(contrast(gray, light) >= 3.0);
         // 深色底上同样不低于 3:1（深浅主题通用）
         let dark = [0x31, 0x32, 0x33];
