@@ -17,11 +17,13 @@ use super::{ClipEntry, ClipKind};
 use crate::taskbar::panel::{load_cjk_font, set_taskbar_hidden, PANEL_FONT};
 use iced::futures::SinkExt;
 use iced::keyboard::{self, key::Named, Key};
-use iced::widget::{button, column, container, row, scrollable, svg, text, text_input, Button, Space};
+use iced::widget::{button, column, container, mouse_area, row, scrollable, svg, text, text_input, Button, Space};
 use iced::{color, font, window, Element, Length, Subscription, Task, Theme};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+#[cfg(unix)]
 use x11rb::connection::Connection;
+#[cfg(unix)]
 use x11rb::protocol::xproto::{ConnectionExt, KeyButMask};
 use std::time::Duration;
 
@@ -231,6 +233,8 @@ enum Message {
     ClearAll,
     /// 切换 win10 精简 / enhanced 增强样式（保存 + 自重启）
     StyleSwitch,
+    /// 鼠标进入/离开条目：控制图钉与删除按钮仅悬停显示
+    RowHover(Option<String>),
     /// 进入/返回剪贴板设置视图
     SettingsOpen,
     SettingsClose,
@@ -278,6 +282,8 @@ struct ClipPanel {
     enhanced: bool,
     /// 是否处于设置视图
     settings: bool,
+    /// 当前鼠标悬停的条目 id（图钉/× 仅悬停显示）
+    hovered: Option<String>,
     /// 设置项（来自主配置，写回即时生效）
     cfg: crate::config::Config,
 }
@@ -291,6 +297,7 @@ impl ClipPanel {
             pin_only: false,
             enhanced: load_style() == "enhanced",
             settings: false,
+            hovered: None,
             cfg: crate::config::Config::load(),
         }
     }
@@ -320,6 +327,7 @@ impl ClipPanel {
             Message::Tick => {
                 self.entries = super::load_entries();
             }
+            Message::RowHover(id) => self.hovered = id,
             Message::SearchChanged(v) => self.filter = v,
             Message::TabSelected(t) => {
                 self.tab = t;
@@ -561,7 +569,12 @@ impl ClipPanel {
         for (ri, chunk) in items.chunks(3).enumerate() {
             let mut r = row![].spacing(10);
             for (ci, e) in chunk.iter().enumerate() {
-                r = r.push(enhanced_card(e, ri * 3 + ci));
+                let hovered = self.hovered.as_deref() == Some(e.id.as_str());
+                r = r.push(
+                    mouse_area(enhanced_card(e, ri * 3 + ci, hovered))
+                        .on_enter(Message::RowHover(Some(e.id.clone())))
+                        .on_exit(Message::RowHover(None)),
+                );
             }
             rows = rows.push(r);
         }
@@ -612,7 +625,12 @@ impl ClipPanel {
         }
         let mut list = column![].spacing(12);
         for e in items {
-            list = list.push(native_row(e));
+            let hovered = self.hovered.as_deref() == Some(e.id.as_str());
+            list = list.push(
+                mouse_area(native_row(e, hovered))
+                    .on_enter(Message::RowHover(Some(e.id.clone())))
+                    .on_exit(Message::RowHover(None)),
+            );
         }
         scrollable(container(list).width(Length::Fill).padding(iced::Padding { top: 8.0, right: 12.0, bottom: 8.0, left: 12.0 }))
             .height(Length::Fill)
@@ -839,9 +857,46 @@ fn native_clickable(
         .on_press(Message::Paste(id, kind))
 }
 
+/// 条目操作区：图钉与 × 仅悬停显示；已固定条目右上角常显蓝色实心图钉标志。
+/// 未悬停时保留等宽占位，避免悬停切换导致文本重排抖动。
+fn row_actions(id: &str, pinned: bool, hovered: bool, btn: (f32, f32)) -> Element<'static, Message> {
+    if hovered {
+        row![
+            icon_button(
+                svg_icon(
+                    if pinned { SVG_PIN_FILLED } else { SVG_PIN },
+                    13.0,
+                    if pinned { "#0078d7" } else { "#a0a0a0" },
+                ),
+                btn,
+                Message::PinToggled(id.to_string()),
+                pinned,
+            ),
+            icon_button(
+                svg_icon(SVG_CLOSE, 13.0, "#a0a0a0"),
+                btn,
+                Message::Delete(id.to_string()),
+                false,
+            ),
+        ]
+        .spacing(2)
+        .align_y(iced::alignment::Vertical::Center)
+        .into()
+    } else if pinned {
+        container(svg_icon(SVG_PIN_FILLED, 13.0, "#0078d7"))
+            .width(btn.0 * 2.0 + 2.0)
+            .height(btn.1)
+            .align_x(iced::alignment::Horizontal::Right)
+            .align_y(iced::alignment::Vertical::Center)
+            .into()
+    } else {
+        Space::new().width(btn.0 * 2.0 + 2.0).height(btn.1).into()
+    }
+}
+
 /// 精简版行：对齐 Python .row-item（灰底 #f2f2f2 / pinned #e8f1fb、圆角 4px、高 70px、
-/// 左侧缩略图 72x44 或文件图标、中间 13px 两行省略文本、右侧 22x22 SVG 图钉 + 叉号）
-fn native_row(e: &ClipEntry) -> Element<'static, Message> {
+/// 左侧缩略图 72x44 或文件图标、中间 13px 两行省略文本、右侧悬停显示图钉 + 叉号）
+fn native_row(e: &ClipEntry, hovered: bool) -> Element<'static, Message> {
     let id = e.id.clone();
     let kind = e.kind;
     let pinned = e.pinned;
@@ -883,26 +938,7 @@ fn native_row(e: &ClipEntry) -> Element<'static, Message> {
         .center_y(Length::Shrink),
     );
 
-    let actions = row![
-        icon_button(
-            svg_icon(
-                if pinned { SVG_PIN_FILLED } else { SVG_PIN },
-                13.0,
-                if pinned { "#0078d7" } else { "#a0a0a0" },
-            ),
-            (22.0, 22.0),
-            Message::PinToggled(id.clone()),
-            pinned,
-        ),
-        icon_button(
-            svg_icon(SVG_CLOSE, 13.0, "#a0a0a0"),
-            (22.0, 22.0),
-            Message::Delete(id.clone()),
-            false,
-        ),
-    ]
-    .spacing(2)
-    .align_y(iced::alignment::Vertical::Center);
+    let actions = row_actions(&id, pinned, hovered, (22.0, 22.0));
 
     let full = row![native_clickable(main, id.clone(), kind), actions]
         .spacing(2)
@@ -936,28 +972,10 @@ fn kind_label(kind: ClipKind) -> &'static str {
 
 /// 增强版卡片：对齐 Python .card（186x110、#fafafa + #e5e5e5 边框、
 /// 元信息头 + 20x20 SVG 图钉/叉号、居中缩略框或 3 行预览、底部数字徽章/已固定）
-fn enhanced_card(e: &ClipEntry, idx: usize) -> Element<'static, Message> {
+fn enhanced_card(e: &ClipEntry, idx: usize, hovered: bool) -> Element<'static, Message> {
     let id = e.id.clone();
     let pinned = e.pinned;
-    let actions = row![
-        icon_button(
-            svg_icon(
-                if pinned { SVG_PIN_FILLED } else { SVG_PIN },
-                13.0,
-                if pinned { "#0078d7" } else { "#a0a0a0" },
-            ),
-            (20.0, 20.0),
-            Message::PinToggled(id.clone()),
-            pinned,
-        ),
-        icon_button(
-            svg_icon(SVG_CLOSE, 13.0, "#a0a0a0"),
-            (20.0, 20.0),
-            Message::Delete(id.clone()),
-            false,
-        ),
-    ]
-    .spacing(1);
+    let actions = row_actions(&id, pinned, hovered, (20.0, 20.0));
 
     let header = row![
         text(format!("{} · {}", kind_label(e.kind), fmt_ts(e.ts)))
@@ -1112,6 +1130,7 @@ fn restart_self() {
 }
 
 /// 登录自启：写/删 ~/.config/autostart/win10taskmon.desktop（对齐 Python autostart）
+#[cfg(unix)]
 fn set_autostart(on: bool) {
     let home = std::env::var("HOME").unwrap_or_default();
     let dir = PathBuf::from(home).join(".config/autostart");
@@ -1128,15 +1147,24 @@ fn set_autostart(on: bool) {
     } else {
         "win10taskmon".to_string()
     };
+    // 与主 .desktop 保持相同的 Icon/StartupWMClass，避免自启实例在任务栏
+    // 退化成通用齿轮图标或与固定图标分成两项
     let content = format!(
-        "[Desktop Entry]\nType=Application\nName=win10taskmon\n\
+        "[Desktop Entry]\nType=Application\nName=Win10 任务管理器\n\
          Comment=Win10-style system monitor with clipboard history\n\
-         Exec={exec}\nX-GNOME-Autostart-enabled=true\nNoDisplay=false\n"
+         Exec={exec}\nIcon=win10taskmon\nStartupWMClass=win10taskmon\n\
+         Categories=System;Utility;Monitor;\nTerminal=false\n\
+         X-GNOME-Autostart-enabled=true\nNoDisplay=false\n"
     );
     let _ = std::fs::write(path, content);
 }
 
+/// Windows 外观预览：不写自启项
+#[cfg(windows)]
+fn set_autostart(_on: bool) {}
+
 /// 防双开：clipboard_panel.pid + 进程名校验
+#[cfg(unix)]
 fn guard_single_instance() {
     let dir = crate::taskbar::runtime_dir();
     let _ = std::fs::create_dir_all(&dir);
@@ -1155,9 +1183,18 @@ fn guard_single_instance() {
     let _ = std::fs::write(&pid_path, std::process::id().to_string());
 }
 
+/// Windows 外观预览：仅记录 pid（不校验进程名，避免依赖 /proc）
+#[cfg(windows)]
+fn guard_single_instance() {
+    let dir = crate::taskbar::runtime_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(dir.join("clipboard_panel.pid"), std::process::id().to_string());
+}
+
 /// 点击窗口外收起（Win10 原生 Win+V 口径）：
 /// 独立 X11 连接以 ~30ms 轮询 query_pointer 的按键边沿（按下瞬间），
 /// 若按下坐标落在面板矩形外则发 Exit；不 grab 指针，不影响其它应用的正常点击。
+#[cfg(unix)]
 fn outside_click_stream() -> impl iced::futures::Stream<Item = Message> {
     iced::stream::channel(4, |mut out: iced::futures::channel::mpsc::Sender<Message>| async move {
         let Ok((conn, _)) = x11rb::connect(None) else {
@@ -1187,6 +1224,34 @@ fn outside_click_stream() -> impl iced::futures::Stream<Item = Message> {
                 if !inside {
                     let _ = out.send(Message::Exit).await;
                     break;
+                }
+            }
+        }
+    })
+}
+
+/// Windows 外观预览：轮询 Win32 鼠标按键与光标位置，点击面板外同样收起
+#[cfg(windows)]
+fn outside_click_stream() -> impl iced::futures::Stream<Item = Message> {
+    iced::stream::channel(4, |mut out: iced::futures::channel::mpsc::Sender<Message>| async move {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
+        };
+        let mut prev = false;
+        loop {
+            futures_timer::Delay::new(Duration::from_millis(16)).await;
+            let down = |vk: i32| unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 };
+            let pressed = down(VK_LBUTTON as i32) || down(VK_RBUTTON as i32) || down(VK_MBUTTON as i32);
+            let just_pressed = pressed && !prev;
+            prev = pressed;
+            if just_pressed {
+                if let Some((px, py)) = cursor_position() {
+                    let (x, y, w, h) = panel_rect();
+                    let inside = px >= x && px <= x + w && py >= y && py <= y + h;
+                    if !inside {
+                        let _ = out.send(Message::Exit).await;
+                        break;
+                    }
                 }
             }
         }
@@ -1234,6 +1299,7 @@ pub fn run() -> iced::Result {
         .theme(|_: &ClipPanel| Theme::Light)
         .title(t("剪贴板", "Clipboard"))
         .window(window::Settings {
+            #[cfg(unix)]
             platform_specific: window::settings::PlatformSpecific {
                 application_id: "clipboard_panel".into(),
                 ..Default::default()
@@ -1280,6 +1346,7 @@ fn panel_origin(w: f32, h: f32) -> (f32, f32) {
 }
 
 /// 读取当前光标坐标（`xdotool getmouselocation --shell` 输出 X=… / Y=…）
+#[cfg(unix)]
 fn cursor_position() -> Option<(f32, f32)> {
     let out = std::process::Command::new("xdotool")
         .args(["getmouselocation", "--shell"])
@@ -1300,6 +1367,20 @@ fn cursor_position() -> Option<(f32, f32)> {
     Some((x?, y?))
 }
 
+/// Windows 外观预览：Win32 读取光标位置
+#[cfg(windows)]
+fn cursor_position() -> Option<(f32, f32)> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    let mut p = POINT { x: 0, y: 0 };
+    if unsafe { GetCursorPos(&mut p) } != 0 {
+        Some((p.x as f32, p.y as f32))
+    } else {
+        None
+    }
+}
+
+#[cfg(unix)]
 fn screen_size() -> (u32, u32) {
     if let Ok(out) = std::process::Command::new("xrandr").arg("--current").output() {
         let s = String::from_utf8_lossy(&out.stdout);
@@ -1319,4 +1400,16 @@ fn screen_size() -> (u32, u32) {
         }
     }
     (1920, 1080)
+}
+
+/// Windows 外观预览：Win32 读取主屏分辨率
+#[cfg(windows)]
+fn screen_size() -> (u32, u32) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+    unsafe {
+        (
+            GetSystemMetrics(SM_CXSCREEN) as u32,
+            GetSystemMetrics(SM_CYSCREEN) as u32,
+        )
+    }
 }

@@ -272,9 +272,10 @@ pub fn make_uri_preview(data: &[u8]) -> String {
     let names: Vec<String> = uris
         .iter()
         .map(|u| {
-            let cleaned = u.trim_start_matches("file://").trim_end_matches('/');
+            let cleaned = u.trim_start_matches("file://").trim_end_matches(['/', '\\']);
+            // 同时兼容 POSIX '/' 与 Windows '\\' 路径分隔符
             cleaned
-                .rsplit('/')
+                .rsplit(['/', '\\'])
                 .next()
                 .unwrap_or(cleaned)
                 .to_string()
@@ -342,7 +343,8 @@ pub fn save_entry(kind: ClipKind, data: &[u8], entries: &mut Vec<ClipEntry>) -> 
         preview: match kind {
             ClipKind::Text => make_preview(data),
             ClipKind::Image => String::new(),
-            ClipKind::File | ClipKind::Link => make_uri_preview(data),
+            ClipKind::File => make_uri_preview(data),
+            ClipKind::Link => make_preview(data),
         },
         size: data.len() as u64,
         pinned: false,
