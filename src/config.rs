@@ -39,6 +39,9 @@ pub struct Config {
     pub startup_page: String,
     /// CPU 页温度叠加曲线（默认关：每核温度已显示在每核缩略图上；右键"温度"控制）
     pub show_cpu_temp: bool,
+    /// 单核被进程死循环独占（持续满载）时的显式告警开关；默认关闭，
+    /// 正常多核高负荷由检测状态机自动排除
+    pub core_spin_notify: bool,
     /// 剪贴板历史子模块开关（独立面板进程 + 后台采集）
     pub clipboard_history: bool,
     /// 剪贴板隐私模式（原版 privacy_mode：不记录任何历史）
@@ -79,6 +82,7 @@ impl Default for Config {
             proc_tree: false,
             startup_page: "processes".to_string(),
             show_cpu_temp: false,
+            core_spin_notify: false,
             // 剪贴板历史默认启用：Win+V 热键即时可用（用户 2026-12-25 要求）
             clipboard_history: true,
             clipboard_privacy: false,
@@ -165,6 +169,7 @@ impl Config {
                 "proc_tree" => cfg.proc_tree = parse_bool(value),
                 "startup_page" => cfg.startup_page = value.to_string(),
                 "show_cpu_temp" => cfg.show_cpu_temp = parse_bool(value),
+                "core_spin_notify" => cfg.core_spin_notify = parse_bool(value),
                 "clipboard_history" => cfg.clipboard_history = parse_bool(value),
                 "clipboard_privacy" => cfg.clipboard_privacy = parse_bool(value),
                 "clipboard_exclude_apps" => cfg.clipboard_exclude_apps = value.to_string(),
@@ -219,6 +224,7 @@ impl Config {
              proc_tree = {}\n\
              startup_page = {}\n\
              show_cpu_temp = {}\n\
+             core_spin_notify = {}\n\
              clipboard_history = {}\n\
              clipboard_privacy = {}\n\
              clipboard_exclude_apps = {}\n\
@@ -245,6 +251,7 @@ impl Config {
             self.proc_tree,
             self.startup_page,
             self.show_cpu_temp,
+            self.core_spin_notify,
             self.clipboard_history,
             self.clipboard_privacy,
             self.clipboard_exclude_apps,
@@ -370,6 +377,21 @@ mod tests {
         assert!(text.contains("window_points = 120"));
         assert!(text.contains("high_temp_threshold = 85"));
         assert!(text.contains("per_core = false"));
+    }
+
+    #[test]
+    fn test_core_spin_notify_default_off_and_serialized() {
+        assert!(!Config::default().core_spin_notify, "核心独占告警必须默认关闭");
+        let cfg = Config {
+            core_spin_notify: true,
+            ..Config::default()
+        };
+        assert!(cfg.to_text().lines().any(|l| l.trim() == "core_spin_notify = true"));
+        let cfg2 = Config {
+            core_spin_notify: false,
+            ..Config::default()
+        };
+        assert!(cfg2.to_text().lines().any(|l| l.trim() == "core_spin_notify = false"));
     }
 
     #[test]

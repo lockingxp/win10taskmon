@@ -2,3 +2,4 @@
 
 pub mod metric;
 pub mod ring;
+pub mod spin;
