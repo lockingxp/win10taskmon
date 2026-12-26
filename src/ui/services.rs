@@ -101,9 +101,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
     let running = app.services.iter().filter(|s| s.active == "active").count();
     let actions: Element<'_, Message> = if let Some(u) = app.selected_service.clone() {
         let mk = |label: &'static str, act: ServiceAction| {
-            button(text(label.to_string()).size(12).font(UI_FONT))
-                .padding([5, 14])
-                .on_press(Message::ServiceAction(act, u.clone()))
+            super::process::win_button(label, true, Message::ServiceAction(act, u.clone()))
         };
         row![
             mk(t("启动", "Start"), ServiceAction::Start),
@@ -114,9 +112,8 @@ pub fn view(app: &App) -> Element<'_, Message> {
         ]
         .into()
     } else {
-        button(text(t("结束任务", "End task").to_string()).size(12).font(UI_FONT))
-            .padding([5, 14])
-            .into()
+        // 与进程页共用 Win10 标准灰按钮样式，避免 iced 默认禁用态的淡紫色
+        super::process::win_button(t("结束任务", "End task"), false, Message::MenuClosed)
     };
     let footer = text(tformat!(
         "服务 {} · 正在运行 {} · 操作需管理员授权（pkexec）", "Services {} · Running {} · Actions require administrator authorization (pkexec)",

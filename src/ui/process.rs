@@ -674,8 +674,8 @@ pub fn summary_view(app: &App) -> iced::Element<'_, Message> {
         .into()
 }
 
-/// Win10 标准灰按钮（结束任务）
-fn win_button(label: &str, enabled: bool, msg: Message) -> iced::Element<'static, Message> {
+/// Win10 标准灰按钮（结束任务 / 服务操作按钮）
+pub(crate) fn win_button(label: &str, enabled: bool, msg: Message) -> iced::Element<'static, Message> {
     button(
         text(label.to_string())
             .size(12)

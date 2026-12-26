@@ -113,6 +113,7 @@ fn sensor_item<'a>(app: &'a App, p: &'a MetricPoint) -> iced::Element<'a, Messag
                 base: None,
                 area: true,
                 dashed: false,
+            y_range: None,
             }]
         })
         .unwrap_or_default();
@@ -268,6 +269,7 @@ fn detail_panel(app: &App) -> iced::Element<'_, Message> {
             base: None,
             area: true,
             dashed: false,
+            y_range: None,
         }],
         y_max: sensor_y_max(rb, point),
         y_label: YLabel::Plain,

@@ -17,10 +17,14 @@ pub const WINDOW_BG: Color = color!(0xffffff);
 pub const PAGE_BG: Color = color!(0xffffff);
 /// 表头 / 分组头 / 状态栏底色
 pub const STRIP_BG: Color = color!(0xf0f0f0);
-/// 页签选中底色（真机约 #f0f0f0，与白色内容区形成清晰层次）
-pub const TAB_SELECT_BG: Color = color!(0xf0f0f0);
+/// 页签选中底色（真机像素采样：选中页签纯白 #ffffff，底边与白色内容区融合）
+pub const TAB_SELECT_BG: Color = color!(0xffffff);
+/// 页签未选中底色（真机 #f0f0f0 + #d9d9d9 1px 边框）
+pub const TAB_BG: Color = color!(0xf0f0f0);
 /// 菜单栏下分隔线、页签/表格/侧栏竖线（真机 #d9d9d9）
 pub const BORDER: Color = color!(0xd9d9d9);
+/// 菜单栏底部 2px 浅灰分隔（真机 y=49 #f2f2f2、y=50 #f0f0f0）
+pub const MENU_BAR_LINE: Color = color!(0xf0f0f0);
 /// 细分隔线（菜单分隔线、表头行线）
 pub const DIVIDER: Color = color!(0xe0e0e0);
 pub const TEXT: Color = color!(0x000000);
@@ -49,8 +53,8 @@ pub const DANGER: Color = color!(0xc94848);
 pub const HDR_BAR_FILL: Color = color!(0xfce49c);
 /// 数值行进度条轨道（极浅米黄，整列数值区同色）
 pub const HDR_BAR_TRACK: Color = color!(0xfffbea);
-/// 侧栏/资源列表选中态（真机为灰色高亮，非蓝色）
-pub const SIDEBAR_SELECT: Color = color!(0xd9d9d9);
+/// 侧栏/资源列表选中态（真机像素采样：淡蓝 #cde8ff，非灰色）
+pub const SIDEBAR_SELECT: Color = color!(0xcde8ff);
 
 // —— 性能页主图（白底 + 同色系浅网格/边框，Win10 1903+ 原图像素采样）——
 /// 主绘图区底色（白）
@@ -100,12 +104,12 @@ pub const PLOT_NET: PlotPalette = PlotPalette {
     fill: color!(0xf7e5d5),
     thumb_border: color!(0xa74f01),
 };
-/// GPU：#117dbb 蓝线 / #d9eaf4 浅蓝网格；侧栏缩略图边框 #66b6ff
+/// GPU：#117dbb 蓝线 / #d9eaf4 浅蓝网格；侧栏缩略图边框同主色 #117dbb
 pub const PLOT_GPU: PlotPalette = PlotPalette {
     line: color!(0x117dbb),
     grid: color!(0xd9eaf4),
     fill: color!(0xf1f6fa),
-    thumb_border: color!(0x66b6ff),
+    thumb_border: color!(0x117dbb),
 };
 
 impl PlotPalette {
@@ -149,7 +153,7 @@ pub const SERIES_CPU_KERNEL_FILL: Color = color!(0xcee2f0);
 /// 内存线（紫，1903+ 真图采样 #8B12AE）
 pub const SERIES_MEM: Color = color!(0x8b12ae);
 /// 内存面积（浅紫，1903+ 真图采样 #ECDEF0）
-pub const SERIES_MEM_FILL: Color = color!(0xecdef0);
+pub const SERIES_MEM_FILL: Color = color!(0xf4f2f4);
 /// 内存合成条（1903+ 真图采样）：已用段极浅灰紫、空闲段白色、
 /// 分段间紫灰细分隔线、外框紫色
 pub const MEM_COMP_USED: Color = color!(0xf4f2f4);
@@ -212,12 +216,13 @@ pub fn heat_text(t: f32) -> Color {
     }
 }
 
-/// Win10 真机菜单投影：下拉/右键菜单带浅阴影，
-/// 让菜单与被覆盖内容（侧栏条目、缩略图）层次分离
+/// 菜单不绘制阴影（alpha=0），仅以 1px 边框分隔层次。
+///
+/// 原因：iced 0.14 tiny-skia 软件渲染器 `engine::draw_quad` 绘制阴影位图时
+/// 硬编码 `clip_mask = None`（不裁剪到脏矩形），而白色背景 `fill_path` 会裁剪到
+/// 本次脏矩形。底层图表/统计每秒刷新产生局部脏矩形时，菜单阴影会被反复叠加到
+/// 未被重绘白底的区域（alpha 0.22 * 0.5 = 0.11/次，逐次加深成 #e3/#d8/#c8 灰块），
+/// 造成菜单半透明、透出横线/曲线、颜色深浅不一。禁用阴影后彻底规避该渲染器缺陷。
 pub fn menu_shadow() -> iced::Shadow {
-    iced::Shadow {
-        color: iced::Color::from_rgba(0.0, 0.0, 0.0, 0.22),
-        offset: iced::Vector::new(0.0, 2.0),
-        blur_radius: 7.0,
-    }
+    iced::Shadow::default()
 }

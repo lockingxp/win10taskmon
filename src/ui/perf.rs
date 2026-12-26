@@ -7,7 +7,7 @@
 
 use crate::i18n::t;
 use iced::alignment::Vertical;
-use iced::widget::{button, column, container, mouse_area, row, scrollable, stack, text, Space};
+use iced::widget::{button, column, container, mouse_area, row, scrollable, text, Space};
 use iced::{Fill, FillPortion};
 
 use super::graph::{PlotGraph, PlotSeries, YLabel, UI_FONT};
@@ -50,17 +50,33 @@ impl PerfResource {
 
 pub fn view(app: &App) -> iced::Element<'_, Message> {
     // 真机入口：性能页左栏右键 → 摘要视图；大图区右键 → 图形摘要视图
+    // 侧栏宽 240（真机 x=9..249 含 1px 竖分隔线），列表内边距 上 10 / 左右 3
     let sidebar_area = mouse_area(
-        scrollable(container(sidebar_list(app, false)).padding([6, 4]).width(Fill))
-            .width(228)
-            .height(Fill),
+        scrollable(
+            container(sidebar_list(app, false))
+                .padding(iced::Padding {
+                    top: 10.0,
+                    right: 2.0,
+                    bottom: 10.0,
+                    left: 4.0,
+                })
+                .width(Fill),
+        )
+        .width(240)
+        .height(Fill),
     )
     .on_right_press(Message::MenuOpened(MenuKind::SidebarCtx));
     let sidebar_area: iced::Element<'_, Message> = sidebar_area.into();
 
+    // 详情区：真机标题距分隔线 26px、右侧留白 44px（含原生滚动条槽位）、顶部 12px
     let detail_area = mouse_area(
         container(detail(app, false))
-            .padding([6, 14])
+            .padding(iced::Padding {
+                top: 12.0,
+                right: 44.0,
+                bottom: 8.0,
+                left: 26.0,
+            })
             .width(Fill)
             .height(Fill),
     )
@@ -86,7 +102,7 @@ pub fn view(app: &App) -> iced::Element<'_, Message> {
 /// （真机行为）；否则仅切换右侧详情资源。
 fn sidebar_list<'a>(app: &'a App, restore_on_click: bool) -> iced::widget::Column<'a, Message> {
     // 侧栏：CPU / 内存 / 每块磁盘（SSD 0、HDD 0、USB…） / 网络
-    let mut sidebar = column![].spacing(2);
+    let mut sidebar = column![].spacing(0);
     sidebar = sidebar.push(sidebar_item(app, PerfResource::Cpu, restore_on_click));
     sidebar = sidebar.push(sidebar_item(app, PerfResource::Memory, restore_on_click));
     // Swap 独立页（比真机多：Linux 虚拟内存口径）
@@ -122,7 +138,7 @@ pub fn floating_ctx_menu(app: &App) -> Option<(iced::Element<'_, Message>, f32)>
 }
 
 /// 侧栏右键菜单（真实 Win10 项）：摘要视图
-fn sidebar_ctx_menu(app: &App) -> (iced::Element<'_, Message>, f32) {
+fn sidebar_ctx_menu(_app: &App) -> (iced::Element<'_, Message>, f32) {
     let col = column![menu_item_checked(
         t("摘要视图", "Summary view"),
         Message::CompactToggled(true),
@@ -130,58 +146,52 @@ fn sidebar_ctx_menu(app: &App) -> (iced::Element<'_, Message>, f32) {
     )]
     .spacing(super::MENU_GAP);
     let panel_h = super::MENU_ITEM_H + super::MENU_PAD * 2.0;
-    let panel = stack![
-        iced::widget::canvas(super::MenuBackdrop {
-            item_heights: vec![super::MENU_ITEM_H],
-            cache: &app.caches.menu_backdrop,
-        })
-        .width(180)
-        .height(panel_h),
-        container(col)
-            .padding(super::MENU_PAD)
-            .width(180),
-    ]
-    .width(180)
-    .height(panel_h);
-    (panel.into(), panel_h)
+    (super::ctx_menu_panel(col, panel_h), panel_h)
 }
 
 // ---------------- 左侧栏 ----------------
 
-fn sidebar_item(app: &App, res: PerfResource, restore_on_click: bool) -> iced::Element<'_, Message> {
-    let selected = app.perf_resource == res;
-
-    let graph = thumbnail(app, res);
-    let value = sidebar_value(app, res);
-
-    // 真机 1903+：动态缩略图在左，名称（大字）+ 详情（小字）在右，
-    // 整行选中高亮灰色（摘要视图同款）；无圆点图标（圆点是 Server 2022 简化样式）
-    let on_press = if restore_on_click {
-        Message::SummaryRowOpened(match res {
-            PerfResource::Cpu => SummaryTarget::Cpu,
-            PerfResource::Memory => SummaryTarget::Memory,
-            PerfResource::Swap => SummaryTarget::Swap,
-            PerfResource::Gpu => SummaryTarget::Gpu,
-            PerfResource::Network => SummaryTarget::Network,
-            PerfResource::Disk => SummaryTarget::Disk(app.perf_disk),
-        })
-    } else {
-        Message::PerfResourceSelected(res)
-    };
+/// 侧栏行通用构件（按真机像素测量还原）：
+/// 左侧 60px 宽缩略图（CPU/内存 60x40，磁盘/网络/GPU 60x50），13px 间距后为
+/// 名称（15px 黑色）+ 1~2 行补充信息（12px 黑色）；行高 = 缩略图高 + 20，
+/// 选中整行淡蓝 #cde8ff（左右各留 3px 由列表内边距提供）。
+fn sidebar_row<'a>(
+    thumb: iced::Element<'a, Message>,
+    thumb_h: f32,
+    title: String,
+    lines: Vec<String>,
+    selected: bool,
+    on_press: Message,
+) -> iced::Element<'a, Message> {
+    use iced::widget::text::Wrapping;
+    let mut text_col = column![text(title)
+        .size(15)
+        .font(UI_FONT)
+        .color(theme::TEXT)
+        .wrapping(Wrapping::None)]
+    .spacing(1);
+    for line in lines {
+        text_col = text_col.push(
+            text(line)
+                .size(12)
+                .font(UI_FONT)
+                .color(theme::TEXT)
+                .wrapping(Wrapping::None),
+        );
+    }
     button(
-        row![
-            iced::widget::canvas(graph).width(56).height(44),
-            column![
-                text(res.title()).size(14).font(UI_FONT),
-                text(value).size(11).font(UI_FONT).color(theme::TEXT_DIM),
-            ]
-            .spacing(3),
-        ]
-        .spacing(10)
-        .align_y(Vertical::Center),
+        row![container(thumb).width(60).height(thumb_h), text_col]
+            .spacing(13)
+            .align_y(Vertical::Top),
     )
-    .padding([5, 7])
+    .padding(iced::Padding {
+        top: 10.0,
+        right: 10.0,
+        bottom: 10.0,
+        left: 10.0,
+    })
     .width(Fill)
+    .height(thumb_h + 20.0)
     .on_press(on_press)
     .style(move |_theme, status| {
         let bg = match (selected, status) {
@@ -202,19 +212,116 @@ fn sidebar_item(app: &App, res: PerfResource, restore_on_click: bool) -> iced::E
     .into()
 }
 
-/// 侧栏当前值摘要（真实 Win10 格式：利用率 + 关键速率/容量）
+fn sidebar_item(app: &App, res: PerfResource, restore_on_click: bool) -> iced::Element<'_, Message> {
+    let selected = app.perf_resource == res;
+    let on_press = if restore_on_click {
+        Message::SummaryRowOpened(match res {
+            PerfResource::Cpu => SummaryTarget::Cpu,
+            PerfResource::Memory => SummaryTarget::Memory,
+            PerfResource::Swap => SummaryTarget::Swap,
+            PerfResource::Gpu => SummaryTarget::Gpu,
+            PerfResource::Network => SummaryTarget::Network,
+            PerfResource::Disk => SummaryTarget::Disk(app.perf_disk),
+        })
+    } else {
+        Message::PerfResourceSelected(res)
+    };
+
+    // 真机侧栏行版式：
+    // - CPU / 内存：名称 + 单行数值（"75% 2.88 GHz"、"7.7/15.9 GB (48%)"）
+    // - GPU 0：名称 + 型号 + 利用率
+    // - 网络：连接类型 + 适配器名 + "发送: x 接收: y Kbps"
+    let (thumb_h, title, lines): (f32, String, Vec<String>) = match res {
+        PerfResource::Cpu | PerfResource::Memory | PerfResource::Swap => {
+            (40.0, res.title().to_string(), vec![sidebar_value(app, res)])
+        }
+        PerfResource::Gpu => {
+            let model = app
+                .snap
+                .gpus
+                .first()
+                .map(|g| g.name.clone())
+                .unwrap_or_default();
+            (
+                50.0,
+                res.title().to_string(),
+                vec![model, sidebar_value(app, res)],
+            )
+        }
+        PerfResource::Network => {
+            let n = &app.snap.network;
+            let title = if n.conn_type.is_empty() {
+                t("网络", "Network").to_string()
+            } else {
+                n.conn_type.clone()
+            };
+            let model = if !n.iface.is_empty() {
+                n.iface.clone()
+            } else {
+                n.nic_name.clone()
+            };
+            let mut lines = Vec::new();
+            if !model.is_empty() {
+                lines.push(model);
+            }
+            lines.push(network_rate_line(n.tx_bps, n.rx_bps));
+            (50.0, title, lines)
+        }
+        PerfResource::Disk => (50.0, res.title().to_string(), vec![sidebar_value(app, res)]),
+    };
+
+    let thumb: iced::Element<'_, Message> = iced::widget::canvas(thumbnail(app, res))
+        .width(60)
+        .height(thumb_h)
+        .into();
+    sidebar_row(thumb, thumb_h, title, lines, selected, on_press)
+}
+
+/// 网络速率数值（真机口径：比特每秒，Kbps/Mbps/Gbps；零值显示 "0"）
+fn rate_num(v: f64) -> String {
+    if v <= 0.0 {
+        "0".to_string()
+    } else if v >= 100.0 {
+        format!("{:.0}", v)
+    } else {
+        format!("{:.1}", v)
+    }
+}
+
+/// 侧栏网络行第三行："发送: 16.0 接收: 8.0 Kbps"（两值共用末尾单位）
+fn network_rate_line(tx_bps: f64, rx_bps: f64) -> String {
+    let (tx, rx) = (tx_bps * 8.0, rx_bps * 8.0);
+    let peak = tx.max(rx);
+    let (unit, div) = if peak >= 1e9 {
+        ("Gbps", 1e9)
+    } else if peak >= 1e6 {
+        ("Mbps", 1e6)
+    } else {
+        ("Kbps", 1e3)
+    };
+    format!(
+        "{}: {} {}: {} {}",
+        t("发送", "Send"),
+        rate_num(tx / div),
+        t("接收", "Receive"),
+        rate_num(rx / div),
+        unit
+    )
+}
+
+/// 侧栏当前值摘要（真实 Win10 格式：CPU "75% 2.88 GHz"、内存 "7.7/15.9 GB (48%)"）
 fn sidebar_value(app: &App, res: PerfResource) -> String {
     match res {
         PerfResource::Cpu => {
             let freq = avg_freq_mhz(app);
-            format!("{:.0}%  {}", app.snap.cpu.overall.total, freq)
+            format!("{:.0}% {}", app.snap.cpu.overall.total, freq)
         }
         PerfResource::Memory => {
             let used = app.snap.memory.used_bytes() as f32 / 1e9;
             let total = app.snap.memory.total_bytes as f32 / 1e9;
             if total > 0.0 {
                 let pct = used / total * 100.0;
-                format!("{:.0}%  {:.1}/{:.1} GB", pct, used, total)
+                format!("{:.1}/{:.1} GB ({:.0}%)", used, total, pct)
             } else {
                 "—".to_string()
             }
@@ -224,7 +331,7 @@ fn sidebar_value(app: &App, res: PerfResource) -> String {
             let total = app.snap.memory.swap_total_bytes as f32 / 1e9;
             if total > 0.0 {
                 let pct = used / total * 100.0;
-                format!("{:.0}%  {:.1}/{:.1} GB", pct, used, total)
+                format!("{:.1}/{:.1} GB ({:.0}%)", used, total, pct)
             } else {
                 t("未启用", "Not available").to_string()
             }
@@ -266,8 +373,8 @@ fn disk_value(_app: &App, d: &crate::core::metric::DiskSnapshot) -> String {
     format!("{:.0}%  {}", d.activity_pct, human_bps(total))
 }
 
-/// 磁盘侧栏条目：动态缩略图 + 显示名（SSD 0 / HDD 0 / USB 0）+
-/// 型号/容量摘要；点击切换到该盘详情
+/// 磁盘侧栏条目：动态缩略图（60x50）+ 显示名（如"磁盘 0 (C: D:)"）+
+/// 介质类型（SSD/HDD）+ 活动百分比；点击切换到该盘详情
 fn disk_sidebar_item<'a>(
     app: &'a App,
     idx: usize,
@@ -280,7 +387,7 @@ fn disk_sidebar_item<'a>(
         match (app.hist.disks.get(idx), app.caches.thumb_disk.get(idx)) {
             (Some(h), Some(c)) => {
                 let graph = PlotGraph {
-        border_override: None,
+                    border_override: None,
                     series: vec![PlotSeries::new(
                         &h.act,
                         theme::SERIES_DISK,
@@ -293,50 +400,24 @@ fn disk_sidebar_item<'a>(
                     thumbnail: true,
                     x_labels: false,
                     corner_label: String::new(),
-            
                 };
-                iced::widget::canvas(graph).width(56).height(44).into()
+                iced::widget::canvas(graph).width(60).height(50).into()
             }
-            _ => Space::new().width(56).height(44).into(),
+            _ => Space::new().width(60).height(50).into(),
         };
-    let value = disk_value(app, disk);
 
-    button(
-        row![
-            body,
-            column![
-                text(disk.label.clone()).size(14).font(UI_FONT),
-                text(value).size(11).font(UI_FONT).color(theme::TEXT_DIM),
-            ]
-            .spacing(3),
-        ]
-        .spacing(10)
-        .align_y(Vertical::Center),
-    )
-    .padding([5, 7])
-    .width(Fill)
-    .on_press(if restore_on_click {
+    let mut lines = Vec::new();
+    if !disk.kind.is_empty() {
+        lines.push(disk.kind.clone());
+    }
+    lines.push(format!("{:.0}%", disk.activity_pct));
+
+    let on_press = if restore_on_click {
         Message::SummaryRowOpened(SummaryTarget::Disk(idx))
     } else {
         Message::PerfDiskSelected(idx)
-    })
-    .style(move |_theme, status| {
-        let bg = match (selected, status) {
-            (true, _) => Some(theme::SIDEBAR_SELECT),
-            (false, button::Status::Hovered) => Some(theme::ROW_HOVER),
-            _ => None,
-        };
-        button::Style {
-            background: bg.map(iced::Background::Color),
-            text_color: theme::TEXT,
-            border: iced::Border {
-                radius: 0.0.into(),
-                ..Default::default()
-            },
-            ..Default::default()
-        }
-    })
-    .into()
+    };
+    sidebar_row(body, 50.0, disk.label.clone(), lines, selected, on_press)
 }
 
 /// 侧栏缩略图（深色小面积图）
@@ -465,98 +546,124 @@ pub fn graph_summary_view(app: &App) -> iced::Element<'_, Message> {
 /// 图形摘要视图内右键菜单：图形摘要视图（勾选，取消即退出）
 /// 图形摘要视图右键菜单：完整模式下未勾选（点击进入）；
 /// 摘要模式下勾选（点击退出）——真机同一菜单项两种状态
-fn detail_ctx_menu(app: &App, in_summary: bool) -> (iced::Element<'_, Message>, f32) {
+fn detail_ctx_menu(_app: &App, in_summary: bool) -> (iced::Element<'_, Message>, f32) {
     let col = column![menu_item_checked(
         t("图形摘要视图", "Graph summary view"),
         Message::GraphSummaryToggled(!in_summary),
         in_summary,
     )]
-    .spacing(1);
+    .spacing(super::MENU_GAP);
     let panel_h = super::MENU_ITEM_H + super::MENU_PAD * 2.0;
-    let panel = stack![
-        iced::widget::canvas(super::MenuBackdrop {
-            item_heights: vec![super::MENU_ITEM_H],
-            cache: &app.caches.menu_backdrop,
-        })
-        .width(180)
-        .height(panel_h),
-        container(col)
-            .padding(super::MENU_PAD)
-            .width(180),
-    ]
-    .width(180)
-    .height(panel_h);
-    (panel.into(), panel_h)
+    (super::ctx_menu_panel(col, panel_h), panel_h)
 }
 
-/// 详情页头：大标题（左）+ 型号紧跟其后（真机 CPU 页版式）
+/// 详情页头：大标题（左，真机约 30px）+ 型号紧跟其后（16px，真机 CPU 页版式）
 fn detail_header_adjacent(title: &str, sub: String) -> iced::Element<'static, Message> {
     row![
-        text(title.to_string()).size(24).font(UI_FONT),
+        text(title.to_string()).size(28).font(UI_FONT).color(theme::TEXT),
         Space::new().width(14),
-        text(sub).size(14).font(UI_FONT),
+        text(sub).size(16).font(UI_FONT).color(theme::TEXT),
     ]
-    .align_y(Vertical::Center)
+    .align_y(Vertical::Bottom)
     .into()
 }
 
-/// 详情页头：大标题（左）+ 摘要（右对齐，真机内存/磁盘页版式）
+/// 详情页头：大标题（左，30px）+ 摘要（右对齐 16px，真机 GPU/内存/磁盘页版式）
 fn detail_header(title: &str, right: String) -> iced::Element<'static, Message> {
     row![
-        text(title.to_string()).size(24).font(UI_FONT),
+        text(title.to_string()).size(28).font(UI_FONT).color(theme::TEXT),
         Space::new().width(Fill),
-        text(right).size(14).font(UI_FONT).color(theme::TEXT),
+        text(right).size(16).font(UI_FONT).color(theme::TEXT),
     ]
-    .align_y(Vertical::Center)
+    .align_y(Vertical::Bottom)
     .into()
 }
 
-/// 图上方量程标注行（真实 Win10：左侧小标题 + 右侧量程上限）
+/// 图上方量程标注行（真实 Win10：左侧小标题 + 右侧量程上限，12px 灰色 #707070）
 fn caption_row(left: &str, right: String) -> iced::Element<'static, Message> {
+    use iced::widget::text::Wrapping;
     row![
         text(left.to_string())
-            .size(11)
+            .size(12)
             .font(UI_FONT)
-            .color(theme::TEXT_DIM),
+            .color(theme::TEXT_DIM)
+            .wrapping(Wrapping::None),
         Space::new().width(Fill),
-        text(right).size(11).font(UI_FONT).color(theme::TEXT_DIM),
+        text(right)
+            .size(12)
+            .font(UI_FONT)
+            .color(theme::TEXT_DIM)
+            .wrapping(Wrapping::None),
     ]
+    .align_y(Vertical::Center)
     .into()
 }
 
 /// 左列大值统计（真实 Win10：小灰标签在大值上方）
 fn stat_big(label: &str, value: String) -> iced::Element<'static, Message> {
+    use iced::widget::text::Wrapping;
     column![
         text(label.to_string())
-            .size(11)
+            .size(12)
             .font(UI_FONT)
-            .color(theme::TEXT_DIM),
-        text(value).size(19).font(UI_FONT),
+            .color(theme::TEXT_DIM)
+            .wrapping(Wrapping::None),
+        text(value)
+            .size(20)
+            .font(UI_FONT)
+            .color(theme::TEXT)
+            .wrapping(Wrapping::None),
     ]
     .spacing(1)
     .into()
 }
 
-/// 右列明细表（标签 + 值）
+/// 右列明细表（标签 + 值，12px）
 fn detail_table(items: Vec<(&'static str, String)>) -> iced::Element<'static, Message> {
-    fn detail_row(label: &str, value: &str) -> iced::Element<'static, Message> {
+    use iced::widget::text::Wrapping;
+    // 两列网格：左列固定宽度放字段名，右列左对齐放值 → 所有值严格上下对齐。
+    // 列宽按最长字段名计算并留 17px 间距（CPU 页“逻辑处理器” 5 字 → 77px，
+    // 与真机实测“标签起点 226、值起点 303”完全一致），不随个别字段长短错位。
+    let max_chars = items
+        .iter()
+        .map(|(l, _)| l.chars().count())
+        .max()
+        .unwrap_or(4);
+    let label_w = (max_chars as f32 * 12.0 + 12.0).clamp(68.0, 150.0);
+
+    fn detail_row(label_w: f32, label: &str, value: &str) -> iced::Element<'static, Message> {
         row![
-            text(label.to_string())
-                .size(11)
-                .font(UI_FONT)
-                .color(theme::TEXT_DIM),
-            Space::new().width(14),
-            text(value.to_string()).size(11).font(UI_FONT),
+            container(
+                text(label.to_string())
+                    .size(12)
+                    .font(UI_FONT)
+                    .color(theme::TEXT_DIM)
+                    .wrapping(Wrapping::None),
+            )
+            .width(label_w)
+            .height(16)
+            .align_y(Vertical::Center),
+            container(
+                text(value.to_string())
+                    .size(12)
+                    .font(UI_FONT)
+                    .color(theme::TEXT)
+                    .wrapping(Wrapping::Word),
+            )
+            .width(Fill)
+            .clip(true)
+            .align_y(Vertical::Center),
         ]
         .align_y(Vertical::Center)
+        .padding(iced::Padding { top: 1.0, bottom: 1.0, left: 0.0, right: 0.0 })
         .into()
     }
 
-    let mut col = column![].spacing(2);
+    let mut col = column![].spacing(1);
     for (label, value) in items {
-        col = col.push(detail_row(label, &value));
+        col = col.push(detail_row(label_w, label, &value));
     }
-    col.into()
+    col.width(Fill).into()
 }
 
 /// 底部统计区：左列大值（已按真机紧凑排布）+ 右列明细。
@@ -576,12 +683,26 @@ fn stats_section(
 }
 
 /// 左列大值横向排布（同排并列，贴近真机）
-fn big_row(items: Vec<iced::Element<'static, Message>>) -> iced::Element<'static, Message> {
-    let mut r = row![].spacing(30);
+fn big_row(col_w: f32, items: Vec<iced::Element<'static, Message>>) -> iced::Element<'static, Message> {
+    // 固定列宽网格：同页每行传入相同 col_w，因此第 1/2/3 列在“利用率/速度”
+    // “进程/线程/句柄”等多行之间严格上下对齐，不随行内个数或数值位数漂移。
+    let mut r = row![].spacing(4);
     for e in items {
-        r = r.push(e);
+        r = r.push(container(e).width(col_w).align_x(iced::alignment::Horizontal::Left));
     }
     r.into()
+}
+
+/// 成对内存值共享单位："9.1/17.7 GB"（避免 "9.1 GB/17.7 GB" 过长导致列内重叠）
+fn pair_gb(a_bytes: u64, b_bytes: u64) -> String {
+    let a = human_bytes_gb(a_bytes);
+    let b = human_bytes_gb(b_bytes);
+    if let Some((_, unit)) = b.split_once(' ') {
+        if let Some(ap) = a.strip_suffix(&format!(" {unit}")) {
+            return format!("{ap}/{b}");
+        }
+    }
+    format!("{a}/{b}")
 }
 
 fn human_bytes_gb(bytes: u64) -> String {
@@ -658,7 +779,21 @@ pub(crate) fn cpu_core_temps_from_snap(snap: &crate::core::metric::Snapshot) -> 
                     .iter()
                     .any(|l| label == *l || label.strip_prefix(*l).is_some_and(|r| r.starts_with(' ')))
         })
-        .map(|p| (core_index_of(&p.id, &p.chip), p.value))
+        .map(|p| {
+            let label = p.label.to_ascii_lowercase();
+            // 优先按 label 的 "Core N" 取核号（Intel coretemp 单芯片多 tempN
+            // 时 hwmon 实例号全是 0，若不按 label 解析，1..N 核会全部取不到
+            // 温度而推 0，曲线贴底不动）；Package 等非 Core 条目键置 u32::MAX，
+            // 只供主图峰值温度使用，不占用核 0。
+            let key = label_core_index(&label).unwrap_or_else(|| {
+                if p.chip.eq_ignore_ascii_case("coretemp") {
+                    u32::MAX
+                } else {
+                    core_index_of(&p.id, &p.chip)
+                }
+            });
+            (key, p.value)
+        })
         .collect();
     temps.sort_by_key(|(i, _)| *i);
     temps
@@ -669,6 +804,13 @@ pub(crate) fn cpu_core_temps_from_snap(snap: &crate::core::metric::Snapshot) -> 
 /// - `hwmon3.zhaoxin_cputemp.temp1` → 3（首段 hwmonN 的 N，多实例 hwmon 布局）
 /// - `hwmon0.coretemp.temp1` → 0（Intel 单芯片多 tempN 时实例号退化为 0，
 ///   此时按 hwmon 序排序即可）
+/// 从传感器 label 提取 "Core N" 的 N（大小写不敏感，label 已转小写）
+fn label_core_index(label: &str) -> Option<u32> {
+    let rest = label.trim().strip_prefix("core")?.trim_start();
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
 fn core_index_of(id: &str, chip: &str) -> u32 {
     if let Some(pos) = id.find(chip) {
         let rest = &id[pos + chip.len()..];
@@ -741,22 +883,22 @@ fn cpu_detail(app: &App, summary: bool) -> iced::Element<'_, Message> {
 
     let stats = stats_section(
         column![
-            big_row(vec![
+            big_row(60.0, vec![
                 stat_big(t("利用率", "Utilization"), format!("{:.0}%", app.snap.cpu.overall.total)),
                 stat_big(t("速度", "Speed"), freq),
             ]),
-            big_row(vec![
+            big_row(60.0, vec![
                 stat_big(t("进程", "Processes"), app.snap.cpu.process_count.to_string()),
                 stat_big(t("线程", "Threads"), app.snap.cpu.thread_count.to_string()),
                 stat_big(t("句柄", "Handles"), handles),
             ]),
             stat_big(t("正常运行时间", "Up time"), format_uptime(app.snap.uptime_secs)),
         ]
-        .spacing(5)
+        .spacing(8)
         .into(),
-        250.0,
+        210.0,
         vec![
-            (t("基本速度", "Base speed"), format_base_speed(app)),
+            (t("基准速度", "Base speed"), format_base_speed(app)),
             (t("最大速度", "Max speed"), format_max_speed(app)),
             (t("体系结构", "Architecture"), if app.snap.cpu.arch.is_empty() {
                 "—".to_string()
@@ -842,7 +984,7 @@ fn cpu_ctx_menu(app: &App) -> (iced::Element<'_, Message>, f32) {
             false,
         ),
     ];
-    // 项高与 MenuBackdrop 的悬停高亮/分隔线定位严格一致：
+    // 项高列表用于计算面板总高（供屏幕边缘翻转定位）：
     // 整体利用率 / 逻辑处理器 / 分隔线 / 显示内核时间 / 温度 / 分隔线 / 图形摘要视图
     let heights = vec![
         super::MENU_ITEM_H,
@@ -856,31 +998,19 @@ fn cpu_ctx_menu(app: &App) -> (iced::Element<'_, Message>, f32) {
     let col = items
         .into_iter()
         .fold(column![].spacing(super::MENU_GAP), |c, e| c.push(e));
-    // 背景 canvas 做 stack base（固定尺寸，与底图曲线同层、按顺序覆盖）；
-    // 菜单项 container 做 i=1（with_layer 新层，文字在白底之后）；
-    // 外层填满叠层区并靠右上对齐
-    let panel_h: f32 = heights.iter().sum::<f32>()
-        + (heights.len().saturating_sub(1)) as f32 * super::MENU_GAP
-        + super::MENU_PAD * 2.0;
-    let panel = stack![
-        iced::widget::canvas(super::MenuBackdrop { item_heights: heights, cache: &app.caches.menu_backdrop })
-            .width(180)
-            .height(panel_h),
-        container(col)
-            .padding(super::MENU_PAD)
-            .width(180),
-    ]
-    .width(180)
-    .height(panel_h);
-    (panel.into(), panel_h)
+    let panel_h = super::menu_panel_height(&heights);
+    (super::ctx_menu_panel(col, panel_h), panel_h)
 }
 
-/// 右键菜单分隔线：占位 1px，灰线由 [`super::MenuBackdrop`] 绘制
-/// （container 背景 quad 会被底下的曲线图元穿透）
+/// 右键菜单分隔线：自身 quad 绘制 1px 灰线（与菜单项同层、顺序绘制，不透底）
 fn ctx_divider() -> iced::Element<'static, Message> {
-    container(Space::new().width(0).height(0))
+    container(Space::new().width(Fill).height(1))
         .width(Fill)
         .height(1)
+        .style(|_| container::Style {
+            background: Some(iced::Background::Color(theme::DIVIDER)),
+            ..Default::default()
+        })
         .into()
 }
 
@@ -901,10 +1031,35 @@ fn format_base_speed(app: &App) -> String {
 }
 
 /// CPU 序列：总占用浅蓝面积；开启内核时间时叠加较深灰蓝面积（真实 Win10 语义）；
-/// 开启温度叠加时另画虚线温度曲线（y 轴口径：°C 直接落在 0-100 刻度上，
-/// 常温 40-90°C 占据下半轴，与利用率曲线视觉可分）。
+/// 开启温度叠加时另画虚线温度曲线（°C 按自身可见窗口自适应量程 `y_range`，
+/// 不占用 0-100% 利用率刻度）。
 /// `temp` 为该图对应的温度历史：CPU 主图传全机峰值 `cpu_temp_max`，
 /// 每核瓦片传该核独立温度历史 `core_temp[idx]`，语义各自对应。
+/// 温度曲线自适应量程：取最近 30 个有效温度（>0）的最小/最大值，
+/// 上下各留 3°C 余量；最小跨度 12°C，防止恒定温度时把 ±0.5°C 噪声放大成大波浪。
+/// 典型 ±3~5°C 的热波动可占据图高约 25%~40%，既有动感又不会乱跳。
+fn temp_plot_range(temp: &RingBuffer<f32>) -> Option<(f32, f32)> {
+    let vals: Vec<f32> = temp
+        .iter()
+        .skip(temp.len().saturating_sub(30))
+        .copied()
+        .filter(|v| *v > 0.0)
+        .collect();
+    if vals.is_empty() {
+        return None;
+    }
+    let lo = vals.iter().copied().fold(f32::INFINITY, f32::min);
+    let hi = vals.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mid = (lo + hi) * 0.5;
+    let mut bottom = lo - 3.0;
+    let mut top = hi + 3.0;
+    if top - bottom < 12.0 {
+        bottom = mid - 6.0;
+        top = mid + 6.0;
+    }
+    Some((bottom.max(0.0), top.max(bottom + 4.0)))
+}
+
 fn cpu_series<'a>(
     app: &'a App,
     total: &'a RingBuffer<f32>,
@@ -916,7 +1071,9 @@ fn cpu_series<'a>(
         theme::SERIES_CPU_TOTAL,
         theme::SERIES_CPU_FILL,
     )];
-    // 温度叠加：取该序列历史峰值>0 才画（无温度源不画）
+    // 温度叠加：取该序列历史峰值>0 才画（无温度源不画）；
+    // 使用独立 °C 自适应量程（不与 0-100% 利用率共用线性比例，否则 ±3°C
+    // 只有几个像素，温度曲线几乎纹丝不动）。
     if app.config.show_cpu_temp
         && temp.is_some_and(|t| t.iter().any(|v| *v > 0.0))
     {
@@ -927,6 +1084,7 @@ fn cpu_series<'a>(
             base: None,
             area: false,
             dashed: true,
+            y_range: temp.and_then(temp_plot_range),
         });
     }
     if app.config.show_kernel_time {
@@ -938,6 +1096,7 @@ fn cpu_series<'a>(
             base: None,
             area: true,
             dashed: true,
+            y_range: None,
         });
     }
     series
@@ -978,8 +1137,10 @@ fn core_cell<'a>(
     // with_layer 独立渲染层，被 tiny_skia 按图元类型分组绘制吞掉）；
     // 数值统一受右键「温度」开关控制
     let temp_label = if app.config.show_cpu_temp {
-        cpu_core_temps(app)
-            .get(idx)
+        let cores_t = cpu_core_temps(app);
+        cores_t
+            .iter()
+            .find(|(k, _)| *k as usize == idx)
             .map(|(_, t)| format!("{t:.0}℃"))
             .unwrap_or_default()
     } else {
@@ -1047,7 +1208,7 @@ fn memory_detail(app: &App, summary: bool) -> iced::Element<'_, Message> {
             comp_segment(theme::MEM_COMP_FREE, free_n),
         ]
         .width(Fill)
-        .height(40),
+        .height(34),
     )
     // 内边距 1px 防止分段底色压住外框线
     .padding(1)
@@ -1076,29 +1237,25 @@ fn memory_detail(app: &App, summary: bool) -> iced::Element<'_, Message> {
         .unwrap_or_else(|| "—".to_string());
     let stats = stats_section(
         column![
-            big_row(vec![
+            big_row(118.0, vec![
                 stat_big(t("使用中", "In use"), human_bytes_gb(mem.used_bytes())),
                 stat_big(t("可用", "Available"), human_bytes_gb(mem.available_bytes)),
             ]),
-            big_row(vec![
+            big_row(118.0, vec![
                 stat_big(
                     t("已提交", "Committed"),
-                    format!(
-                        "{}/{}",
-                        human_bytes_gb(mem.committed_as_bytes),
-                        human_bytes_gb(mem.commit_limit_bytes)
-                    ),
+                    pair_gb(mem.committed_as_bytes, mem.commit_limit_bytes),
                 ),
                 stat_big(t("已缓存", "Cached"), human_bytes_gb(mem.cached_bytes)),
             ]),
-            big_row(vec![
+            big_row(118.0, vec![
                 stat_big(t("分页缓冲池", "Paged pool"), human_bytes_gb(mem.paged_pool_bytes)),
                 stat_big(t("非分页缓冲池", "Non-paged pool"), human_bytes_gb(mem.nonpaged_pool_bytes)),
             ]),
         ]
-        .spacing(6)
+        .spacing(4)
         .into(),
-        320.0,
+        222.0,
         vec![
             // 真机 Win10 内存页右列：速度 / 已使用的插槽 / 硬件保留的内存
             (t("速度", "Speed"), speed_text),
@@ -1115,9 +1272,9 @@ fn memory_detail(app: &App, summary: bool) -> iced::Element<'_, Message> {
             (
                 t("交换空间", "Swap"),
                 format!(
-                    "{}/{}",
-                    human_bytes_gb(swap_used),
-                    human_bytes_gb(mem.swap_total_bytes)
+                    "{:.1}/{:.1} GB",
+                    swap_used as f64 / 1e9,
+                    mem.swap_total_bytes as f64 / 1e9
                 ),
             ),
             (t("总容量", "Total"), human_bytes_gb(mem.total_bytes)),
@@ -1132,7 +1289,7 @@ fn memory_detail(app: &App, summary: bool) -> iced::Element<'_, Message> {
         comp_caption,
         comp_bar,
     ]
-    .spacing(6);
+    .spacing(5);
     if !summary {
         body = body.push(stats);
     }
@@ -1176,18 +1333,18 @@ fn swap_detail(app: &App, summary: bool) -> iced::Element<'_, Message> {
 
     let stats = stats_section(
         column![
-            big_row(vec![
+            big_row(115.0, vec![
                 stat_big(t("使用中", "In use"), human_bytes_gb(used_b)),
                 stat_big(t("可用", "Available"), human_bytes_gb(mem.swap_free_bytes)),
             ]),
-            big_row(vec![stat_big(
+            big_row(115.0, vec![stat_big(
                 t("总量", "Total"),
                 human_bytes_gb(mem.swap_total_bytes),
             )]),
         ]
         .spacing(6)
         .into(),
-        250.0,
+        200.0,
         vec![
             (t("使用率", "Usage"), format!("{:.0}%", pct)),
             // /proc/meminfo 口径：SwapCached 是换出后仍驻留内存的部分
@@ -1247,8 +1404,10 @@ fn gpu_detail(app: &App, summary: bool) -> iced::Element<'_, Message> {
     };
 
     let header = detail_header("GPU", gpu.name.clone());
-    let chart_h = if summary { 76.0 } else { 52.0 };
-    let mem_chart_h = if summary { 92.0 } else { 56.0 };
+    // GPU 页图表高度：2x2 图 60px、两条显存图 54px
+    // （真机为 73/67 但页面带滚动条；复刻版无详情滚动条，略缩高度以完整显示统计区）
+    let chart_h = 60.0;
+    let mem_chart_h = 54.0;
 
     // 2×2 指标图（对应 Win10 3D/Copy/Video Decode/Compute_0 四图位）
     // 动态量程：以窗口内峰值 ×1.15 为上限，避免数值小幅波动在 0-100 固定
@@ -1271,7 +1430,7 @@ fn gpu_detail(app: &App, summary: bool) -> iced::Element<'_, Message> {
             ),
             gpu_plot(&app.hist.gpu_util, 100.0, &app.caches.gpu[0], chart_h),
         ]
-        .spacing(2)
+        .spacing(6)
         .width(Fill),
         column![
             caption_row(
@@ -1280,7 +1439,7 @@ fn gpu_detail(app: &App, summary: bool) -> iced::Element<'_, Message> {
             ),
             gpu_plot(&app.hist.gpu_freq, freq_max, &app.caches.gpu[1], chart_h),
         ]
-        .spacing(2)
+        .spacing(6)
         .width(Fill),
     ]
     .spacing(10)
@@ -1294,7 +1453,7 @@ fn gpu_detail(app: &App, summary: bool) -> iced::Element<'_, Message> {
             ),
             gpu_plot(&app.hist.gpu_temp, temp_max, &app.caches.gpu[2], chart_h),
         ]
-        .spacing(2)
+        .spacing(6)
         .width(Fill),
         column![
             caption_row(
@@ -1303,7 +1462,7 @@ fn gpu_detail(app: &App, summary: bool) -> iced::Element<'_, Message> {
             ),
             gpu_plot(&app.hist.gpu_fan, fan_max, &app.caches.gpu[3], chart_h),
         ]
-        .spacing(2)
+        .spacing(6)
         .width(Fill),
     ]
     .spacing(10)
@@ -1316,7 +1475,7 @@ fn gpu_detail(app: &App, summary: bool) -> iced::Element<'_, Message> {
         caption_row(t("专用 GPU 内存利用率", "Dedicated GPU memory utilization"), vram_total_gb),
         gpu_plot(&app.hist.gpu_vram, vram_total_mb, &app.caches.gpu[4], mem_chart_h),
     ]
-    .spacing(2)
+    .spacing(6)
     .width(Fill);
 
     // 共享 GPU 内存利用率（核显与系统内存共享，以系统已用内存为实时口径）
@@ -1328,7 +1487,7 @@ fn gpu_detail(app: &App, summary: bool) -> iced::Element<'_, Message> {
         ),
         gpu_plot(&app.hist.gpu_shared, ram_total_mb, &app.caches.gpu[5], mem_chart_h),
     ]
-    .spacing(2)
+    .spacing(6)
     .width(Fill);
 
     let mem_text = match (gpu.mem_used_mb, gpu.mem_total_mb) {
@@ -1361,7 +1520,7 @@ fn gpu_detail(app: &App, summary: bool) -> iced::Element<'_, Message> {
         details.push((t("风扇转速", "Fan speed"), format!("{f:.0}%")));
     }
     let stats = stats_section(
-        column![big_row(vec![
+        column![big_row(105.0, vec![
             stat_big(
                 t("利用率", "Utilization"),
                 gpu.utilization.map(|u| format!("{:.0}%", u)).unwrap_or_else(|| "—".into()),
@@ -1370,22 +1529,28 @@ fn gpu_detail(app: &App, summary: bool) -> iced::Element<'_, Message> {
         ])]
         .spacing(6)
         .into(),
-        260.0,
+        235.0,
         details,
     );
 
-    let mut col = column![
-        header,
-        grid_top,
-        grid_bottom,
-        dedicated,
-        shared,
-    ]
-    .spacing(5)
-    .width(Fill)
-    .height(Fill);
+    // 真机纵向节奏（像素测量）：标题→图注 6、图注→图 4、图→下一图注 9、
+    // 共享显存图→统计区 16
+    // 图表列相对标题/统计区右移 4px（真机：标题 x=276、图框 x=280）
+    let mut col = column![header]
+        .spacing(0)
+        .width(Fill)
+        .height(Fill);
+    col = col.push(Space::new().height(8));
+    col = col.push(inset4(grid_top.into()));
+    col = col.push(Space::new().height(10));
+    col = col.push(inset4(grid_bottom.into()));
+    col = col.push(Space::new().height(11));
+    col = col.push(inset4(dedicated.into()));
+    col = col.push(Space::new().height(4));
+    col = col.push(inset4(shared.into()));
 
     if !summary {
+        col = col.push(Space::new().height(18));
         col = col.push(stats);
     }
 
@@ -1404,7 +1569,21 @@ fn gpu_detail(app: &App, summary: bool) -> iced::Element<'_, Message> {
     col.into()
 }
 
+/// 图表列左内缩 4px（真机 GPU 页标题 x=276、图框 x=280 的 4px 错位）
+fn inset4<'a>(el: iced::Element<'a, Message>) -> iced::Element<'a, Message> {
+    container(el)
+        .padding(iced::Padding {
+            top: 0.0,
+            right: 0.0,
+            bottom: 0.0,
+            left: 4.0,
+        })
+        .width(Fill)
+        .into()
+}
+
 /// 系统页大小（KB，libc sysconf）
+#[cfg(unix)]
 fn page_size_kb() -> u64 {
     let sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     if sz > 0 {
@@ -1412,6 +1591,12 @@ fn page_size_kb() -> u64 {
     } else {
         4
     }
+}
+
+/// Windows 外观预览：固定 4 KB
+#[cfg(not(unix))]
+fn page_size_kb() -> u64 {
+    4
 }
 
 fn comp_segment(color: iced::Color, fraction: f32) -> iced::Element<'static, Message> {
@@ -1519,7 +1704,7 @@ fn disk_detail(app: &App, idx: usize, summary: bool) -> iced::Element<'_, Messag
         };
 
     let capacity_big = if disk.is_system && disk.used_bytes > 0 {
-        format!("{}/{}", human_bytes_gb(disk.used_bytes), human_bytes_gb(disk.used_bytes + disk.free_bytes))
+        pair_gb(disk.used_bytes, disk.used_bytes + disk.free_bytes)
     } else if disk.total_bytes > 0 {
         human_bytes_gb(disk.total_bytes)
     } else {
@@ -1533,30 +1718,20 @@ fn disk_detail(app: &App, idx: usize, summary: bool) -> iced::Element<'_, Messag
             s.clone()
         }
     };
-    // 真机：读/写速度两栏间绿色虚线分隔
-    let rw_row = row![
-        stat_big(t("读速度", "Read speed"), human_bps(disk.read_bps)),
-        container(Space::new().width(1).height(34))
-            .style(|_| container::Style {
-                background: Some(iced::Background::Color(theme::SERIES_DISK)),
-                ..Default::default()
-            }),
-        stat_big(t("写速度", "Write speed"), human_bps(disk.write_bps)),
-    ]
-    .spacing(14)
-    .align_y(Vertical::Bottom);
+    // 磁盘：活动时间 / 读速度 / 写速度 / 容量 上下分栏（用户要求，替代读/写左右并排）
     let stats = stats_section(
         column![
-            big_row(vec![stat_big(
+            stat_big(
                 t("活动时间", "Active time"),
                 format!("{:.0}%", disk.activity_pct),
-            )]),
-            rw_row,
+            ),
+            stat_big(t("读速度", "Read speed"), human_bps(disk.read_bps)),
+            stat_big(t("写速度", "Write speed"), human_bps(disk.write_bps)),
             stat_big(t("容量", "Capacity"), capacity_big),
         ]
         .spacing(6)
         .into(),
-        300.0,
+        180.0,
         vec![
             (t("硬件名称", "Hardware name"), dash(&disk.model)),
             // 硬件详细 ID（真机 Win10 不含序列号，Linux 增补）
@@ -1685,6 +1860,7 @@ fn network_detail(app: &App, summary: bool) -> iced::Element<'_, Message> {
                 base: None,
                 area: false,
                 dashed: true,
+            y_range: None,
             },
         ],
         y_max,
@@ -1698,13 +1874,14 @@ fn network_detail(app: &App, summary: bool) -> iced::Element<'_, Message> {
     };
 
     let stats = stats_section(
-        column![big_row(vec![
+        // 网络：发送 / 接收 上下分栏（用户要求，替代左右并排）
+        column![
             stat_big(t("发送", "Send"), human_bps(app.snap.network.tx_bps)),
             stat_big(t("接收", "Receive"), human_bps(app.snap.network.rx_bps)),
-        ]),]
-        .spacing(8)
+        ]
+        .spacing(6)
         .into(),
-        260.0,
+        135.0,
         vec![
             (t("网卡名称", "NIC name"), if app.snap.network.nic_name.is_empty() {
                 "—".to_string()
@@ -1809,26 +1986,13 @@ pub fn summary_view(app: &App) -> iced::Element<'_, Message> {
 }
 
 /// 摘要视图内右键菜单（真实 Win10 项）：摘要视图（勾选，取消即退出）
-fn summary_ctx_menu(app: &App) -> (iced::Element<'_, Message>, f32) {
+fn summary_ctx_menu(_app: &App) -> (iced::Element<'_, Message>, f32) {
     let items = vec![menu_item_checked(t("摘要视图", "Summary view"), Message::CompactToggled(false), true)];
     let col = items
         .into_iter()
         .fold(column![].spacing(1), |c, e| c.push(e));
     let panel_h = super::MENU_ITEM_H + super::MENU_PAD * 2.0;
-    let panel = stack![
-        iced::widget::canvas(super::MenuBackdrop {
-            item_heights: vec![super::MENU_ITEM_H],
-            cache: &app.caches.menu_backdrop,
-        })
-        .width(180)
-        .height(panel_h),
-        container(col)
-            .padding(super::MENU_PAD)
-            .width(180),
-    ]
-    .width(180)
-    .height(panel_h);
-    (panel.into(), panel_h)
+    (super::ctx_menu_panel(col, panel_h), panel_h)
 }
 
 /// 网络图 Y 上限：窗口内峰值 × 1.2，下限 1MB/s

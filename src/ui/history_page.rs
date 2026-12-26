@@ -84,13 +84,22 @@ pub fn view(app: &App) -> Element<'_, Message> {
             format!("{:.1} {}", x, U[u])
         };
         let line = |a: &str, b: String, c: String| -> Element<'static, Message> {
+            // 三列定宽网格：资源名 | 均值列 | 峰值列，各列值上下严格对齐
             container(
                 row![
-                    text(a.to_string()).size(12).font(UI_FONT).color(theme::TEXT_DIM),
-                    iced::widget::Space::new().width(20),
-                    text(tformat!("均值 {}", "Average {}", b)).size(13).font(UI_FONT),
-                    iced::widget::Space::new().width(24),
-                    text(tformat!("峰值 {}", "Peak {}", c)).size(13).font(UI_FONT),
+                    container(text(a.to_string()).size(12).font(UI_FONT).color(theme::TEXT_DIM))
+                        .width(64),
+                    container(
+                        text(tformat!("均值 {}", "Average {}", b))
+                            .size(13)
+                            .font(UI_FONT)
+                            .wrapping(iced::widget::text::Wrapping::None),
+                    )
+                    .width(140),
+                    text(tformat!("峰值 {}", "Peak {}", c))
+                        .size(13)
+                        .font(UI_FONT)
+                        .wrapping(iced::widget::text::Wrapping::None),
                 ]
                 .align_y(iced::alignment::Vertical::Center),
             )
