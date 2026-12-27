@@ -6,7 +6,7 @@
 //! {"ts":<unix_ms>,"cpu":<%>,"mem":<GB>,"rx":<B/s>,"tx":<B/s>}
 //! 每 60 秒追加一条；读取时按需过滤，30 天约 4.3 万行（<2 MB）。
 
-use crate::core::metric::Snapshot;
+use crate::core::metric::{Snapshot, BYTES_PER_GB};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::io::Write;
 use std::path::PathBuf;
@@ -56,7 +56,7 @@ impl HistoryStore {
             "{{\"ts\":{},\"cpu\":{:.1},\"mem\":{:.2},\"rx\":{:.0},\"tx\":{:.0}}}\n",
             snap.timestamp_ms,
             snap.cpu.overall.total,
-            snap.memory.used_bytes() as f64 / 1e9,
+            snap.memory.used_bytes() as f64 / BYTES_PER_GB,
             snap.network.rx_bps,
             snap.network.tx_bps,
         );

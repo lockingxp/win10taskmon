@@ -303,6 +303,16 @@ pub fn collect_all(sources: &mut [Box<dyn MetricSource>]) -> Snapshot {
     snap
 }
 
+/// 1 MB 对应的字节数（1024 进制，即 1 MiB），与 `human_bytes()` 一致。
+pub const BYTES_PER_MB: f64 = (1 << 20) as f64;
+
+/// 1 GB 对应的字节数（1024 进制，即 1 GiB）。
+///
+/// Win10 任务管理器的内存/Swap 容量按 1024 进制计算但标签写 "GB"，
+/// 与 `human_bytes()` 一致；不得使用十进制 1e9，否则 16 GiB 内存会
+/// 被显示成 16.8 GB，与同页「总容量」自相矛盾。
+pub const BYTES_PER_GB: f64 = (1 << 30) as f64;
+
 /// 字节数的人类可读格式（1024 进制，Win10 风格）
 pub fn human_bytes(bytes: f64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
@@ -334,6 +344,9 @@ mod tests {
         assert_eq!(human_bytes(2048.0), "2.0 KB");
         assert_eq!(human_bytes(1536.0 * 1024.0), "1.5 MB");
         assert_eq!(human_bytes(3.2 * 1024.0 * 1024.0 * 1024.0), "3.2 GB");
+        // Win10 内存口径：16 GiB 硬件扣保留后约 15.6 GiB，应显示 15.6 GB 而非 16.8 GB
+        let mem_total = 15.6 * BYTES_PER_GB;
+        assert_eq!(human_bytes(mem_total), format!("{:.1} GB", mem_total / BYTES_PER_GB));
     }
 
     #[test]

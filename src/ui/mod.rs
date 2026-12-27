@@ -41,7 +41,7 @@ pub struct SpinBanner {
     pub body: String,
     pub pid: Option<u32>,
 }
-use crate::core::metric::{collect_all, Snapshot};
+use crate::core::metric::{collect_all, Snapshot, BYTES_PER_GB, BYTES_PER_MB};
 use crate::core::ring::RingBuffer;
 use crate::taskbar;
 
@@ -941,10 +941,12 @@ impl App {
         }
         self.hist
             .mem_used
-            .push(snap.memory.used_bytes() as f32 / 1e9);
-        // Swap 已用（GB）：无 Swap 时恒 0，曲线平线
+            .push(snap.memory.used_bytes() as f32 / BYTES_PER_GB as f32);
+        // Swap 已用（GB，1024 进制对齐 Win10）：无 Swap 时恒 0，曲线平线
         self.hist.swap_used.push(
-            (snap.memory.swap_total_bytes.saturating_sub(snap.memory.swap_free_bytes)) as f32 / 1e9,
+            (snap.memory.swap_total_bytes.saturating_sub(snap.memory.swap_free_bytes))
+                as f32
+                / BYTES_PER_GB as f32,
         );
         // GPU 0 多图指标（无 GPU/读不到时平线 0）
         let gpu = snap.gpus.first();
@@ -964,7 +966,7 @@ impl App {
             .gpu_vram
             .push(gpu.and_then(|g| g.mem_used_mb).unwrap_or(0.0) as f32);
         // 共享 GPU 内存（核显占用系统内存：以系统已用内存作为口径）
-        let shared_mb = snap.memory.used_bytes() as f32 / 1_000_000.0;
+        let shared_mb = snap.memory.used_bytes() as f32 / BYTES_PER_MB as f32;
         self.hist.gpu_shared.push(shared_mb);
         // 多盘历史：先同步数量再推入（USB 热插增减）
         self.hist.ensure_disk_buffers(snap.disks.len());

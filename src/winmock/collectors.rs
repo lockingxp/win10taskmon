@@ -236,12 +236,12 @@ impl MetricSource for MockCollector {
         snap.cpu.sockets = 1;
         snap.cpu.arch = "x64".into();
 
-        // ---- 内存：16 GB，约 48% 已用 ----
-        let total_mem: u64 = 15_900_000_000;
+        // ---- 内存：15.9 GB（1024 进制，对齐真机 Win10 显示），约 48% 已用 ----
+        let total_mem: u64 = (15.9 * BYTES_PER_GB) as u64;
         let used_frac = 0.48 + (t * 0.03).sin() * 0.015;
         snap.memory.total_bytes = total_mem;
         snap.memory.available_bytes = (total_mem as f64 * (1.0 - used_frac as f64)) as u64;
-        snap.memory.swap_total_bytes = 2_000_000_000;
+        snap.memory.swap_total_bytes = (2.0 * BYTES_PER_GB) as u64;
         snap.memory.swap_free_bytes = 1_720_000_000;
         snap.memory.swap_cached_bytes = 60_000_000;
         snap.memory.cached_bytes = 4_260_000_000;

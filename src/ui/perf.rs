@@ -13,7 +13,7 @@ use iced::{Fill, FillPortion};
 use super::graph::{PlotGraph, PlotSeries, YLabel, UI_FONT};
 use super::theme;
 use super::{menu_item_checked, App, MenuKind, Message, SummaryTarget};
-use crate::core::metric::human_bps;
+use crate::core::metric::{human_bps, BYTES_PER_GB, BYTES_PER_MB};
 use crate::core::ring::RingBuffer;
 
 /// 右侧详情当前选中的资源
@@ -317,8 +317,8 @@ fn sidebar_value(app: &App, res: PerfResource) -> String {
             format!("{:.0}% {}", app.snap.cpu.overall.total, freq)
         }
         PerfResource::Memory => {
-            let used = app.snap.memory.used_bytes() as f32 / 1e9;
-            let total = app.snap.memory.total_bytes as f32 / 1e9;
+            let used = app.snap.memory.used_bytes() as f32 / BYTES_PER_GB as f32;
+            let total = app.snap.memory.total_bytes as f32 / BYTES_PER_GB as f32;
             if total > 0.0 {
                 let pct = used / total * 100.0;
                 format!("{:.1}/{:.1} GB ({:.0}%)", used, total, pct)
@@ -327,8 +327,8 @@ fn sidebar_value(app: &App, res: PerfResource) -> String {
             }
         }
         PerfResource::Swap => {
-            let used = (app.snap.memory.swap_total_bytes.saturating_sub(app.snap.memory.swap_free_bytes)) as f32 / 1e9;
-            let total = app.snap.memory.swap_total_bytes as f32 / 1e9;
+            let used = (app.snap.memory.swap_total_bytes.saturating_sub(app.snap.memory.swap_free_bytes)) as f32 / BYTES_PER_GB as f32;
+            let total = app.snap.memory.swap_total_bytes as f32 / BYTES_PER_GB as f32;
             if total > 0.0 {
                 let pct = used / total * 100.0;
                 format!("{:.1}/{:.1} GB ({:.0}%)", used, total, pct)
@@ -440,7 +440,7 @@ fn thumbnail<'a>(app: &'a App, res: PerfResource) -> PlotGraph<'a, f32> {
                 theme::SERIES_MEM,
                 theme::SERIES_MEM_FILL,
             )],
-            (app.snap.memory.total_bytes as f32 / 1e9).max(1.0),
+            (app.snap.memory.total_bytes as f32 / BYTES_PER_GB as f32).max(1.0),
             YLabel::Plain,
             " GB".to_string(),
             &app.caches.thumb_mem,
@@ -463,7 +463,7 @@ fn thumbnail<'a>(app: &'a App, res: PerfResource) -> PlotGraph<'a, f32> {
                 theme::SERIES_MEM,
                 theme::SERIES_MEM_FILL,
             )],
-            (app.snap.memory.swap_total_bytes as f32 / 1e9).max(1.0),
+            (app.snap.memory.swap_total_bytes as f32 / BYTES_PER_GB as f32).max(1.0),
             YLabel::Plain,
             " GB".to_string(),
             &app.caches.thumb_swap,
@@ -706,10 +706,10 @@ fn pair_gb(a_bytes: u64, b_bytes: u64) -> String {
 }
 
 fn human_bytes_gb(bytes: u64) -> String {
-    if bytes >= 1 << 30 {
-        format!("{:.1} GB", bytes as f64 / (1 << 30) as f64)
-    } else if bytes >= 1 << 20 {
-        format!("{:.1} MB", bytes as f64 / (1 << 20) as f64)
+    if bytes as f64 >= BYTES_PER_GB {
+        format!("{:.1} GB", bytes as f64 / BYTES_PER_GB)
+    } else if bytes as f64 >= BYTES_PER_MB {
+        format!("{:.1} MB", bytes as f64 / BYTES_PER_MB)
     } else {
         crate::core::metric::human_bytes(bytes as f64)
     }
@@ -1169,7 +1169,7 @@ fn core_cell<'a>(
 
 fn memory_detail(app: &App, summary: bool) -> iced::Element<'_, Message> {
     let mem = &app.snap.memory;
-    let total_gb = mem.total_bytes as f32 / 1e9;
+    let total_gb = mem.total_bytes as f32 / BYTES_PER_GB as f32;
 
     // 真机内存页：标题右侧只显示总容量（如 8.0 GB），已用比在侧栏
     let header = detail_header(t("内存", "Memory"), format!("{:.1} GB", total_gb));
@@ -1274,8 +1274,8 @@ fn memory_detail(app: &App, summary: bool) -> iced::Element<'_, Message> {
                 t("交换空间", "Swap"),
                 format!(
                     "{:.1}/{:.1} GB",
-                    swap_used as f64 / 1e9,
-                    mem.swap_total_bytes as f64 / 1e9
+                    swap_used as f64 / BYTES_PER_GB,
+                    mem.swap_total_bytes as f64 / BYTES_PER_GB
                 ),
             ),
             (t("总容量", "Total"), human_bytes_gb(mem.total_bytes)),
@@ -1300,9 +1300,9 @@ fn memory_detail(app: &App, summary: bool) -> iced::Element<'_, Message> {
 /// Swap 独立页（比真机多一页：Linux 虚拟内存口径，样式对齐内存页）
 fn swap_detail(app: &App, summary: bool) -> iced::Element<'_, Message> {
     let mem = &app.snap.memory;
-    let total_gb = mem.swap_total_bytes as f32 / 1e9;
+    let total_gb = mem.swap_total_bytes as f32 / BYTES_PER_GB as f32;
     let used_b = mem.swap_total_bytes.saturating_sub(mem.swap_free_bytes);
-    let used_gb = used_b as f32 / 1e9;
+    let used_gb = used_b as f32 / BYTES_PER_GB as f32;
     let pct = if total_gb > 0.0 { used_gb / total_gb * 100.0 } else { 0.0 };
 
     let header = detail_header("Swap", format!("{:.1} GB", total_gb));
@@ -1480,7 +1480,7 @@ fn gpu_detail(app: &App, summary: bool) -> iced::Element<'_, Message> {
     .width(Fill);
 
     // 共享 GPU 内存利用率（核显与系统内存共享，以系统已用内存为实时口径）
-    let ram_total_mb = app.snap.memory.total_bytes as f32 / 1_000_000.0;
+    let ram_total_mb = app.snap.memory.total_bytes as f32 / BYTES_PER_MB as f32;
     let shared = column![
         caption_row(
             t("共享 GPU 内存利用率", "Shared GPU memory utilization"),
