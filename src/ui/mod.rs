@@ -1646,7 +1646,7 @@ pub const MENU_PAD: f32 = 4.0;
 /// 菜单项间距（px）。
 pub const MENU_GAP: f32 = 1.0;
 
-/// 菜单面板样式（quad 绘制：白底 + 1px 边框 + 轻投影）。
+/// 菜单面板样式（白底 + 1px 浅灰边框，禁用阴影规避 tiny-skia 脏矩形叠加缺陷）。
 ///
 /// 说明：tiny-skia 渲染器按 stack 图层顺序逐层绘制（每层先 quads 再 primitives
 /// 最后文字），因此上层普通 container 的白底 quad 本来就会盖住下层页面的
@@ -1695,7 +1695,7 @@ pub fn dismiss_layer() -> iced::Element<'static, Message> {
         .into()
 }
 
-/// 菜单面板：白底容器 + 1px 浅灰边框 + 轻投影（quad 绘制，不透底）。
+/// 菜单面板：白底容器 + 1px 浅灰边框，不绘制阴影（规避 tiny-skia 脏矩形阴影叠加缺陷）。
 ///
 /// `heights` 为每项高度（与 button 布局严格一致），用于白底尺寸与
 /// 悬停高亮定位。`MENU_ITEM_H` 为普通项，分隔线为 1.0。

@@ -169,13 +169,14 @@ fn wave(t: f32, phase: f32, base: f32, amp: f32) -> f32 {
     base + amp * s
 }
 
+#[derive(Default)]
 pub struct MockCollector {
     tick: u64,
 }
 
 impl MockCollector {
     pub fn new() -> Self {
-        Self { tick: 0 }
+        Self::default()
     }
 }
 
@@ -360,7 +361,8 @@ impl MetricSource for MockCollector {
 
 fn mock_processes(t: f32) -> Vec<ProcessRow> {
     // (名称, pid, ppid, uid, CPU 基准%, 内存 MB, 磁盘 KB/s)
-    const SPEC: &[(&str, u32, u32, Option<u32>, f32, u64, f64)] = &[
+    type ProcSpec = (&'static str, u32, u32, Option<u32>, f32, u64, f64);
+    const SPEC: &[ProcSpec] = &[
         // —— 应用（当前用户 uid 1000）——
         ("win10taskmon", 4210, 2380, Some(1000), 1.6, 32, 4.0),
         ("firefox", 5120, 2380, Some(1000), 9.5, 860, 120.0),

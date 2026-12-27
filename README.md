@@ -20,10 +20,10 @@
 - **性能页**：左侧资源栏（CPU/内存/磁盘/网络，白底序列色缩略图+当前值），右侧白底大图（30 秒滑动窗口、浅灰网格、底部 30 秒/0 时间轴，对齐 Win10 真机口径）；CPU 总占用浅蓝面积 + 内核时间灰蓝虚线 + 温度虚线曲线（右键「温度」开关）；每核视图为 8 块白底细框瓦片，**每核温度标注在瓦片右上角**（如「67℃」，与温度曲线同受右键菜单控制）；下方两列统计（利用率/速度/进程/线程/正常运行时间等）。
 - **CPU 温度**：不单设传感器页，温度已并入性能页 CPU 视图（总占用曲线的温度虚线 + 每核瓦片右上角标注，见上条与右键「温度」开关）。温度识别不绑定硬件：驱动名（zhaoxin_cputemp/coretemp/k10temp/zenpower）、chip 名含 cpu、label 语义（Core/CPU/Package/Tdie/Tctl）三层规则；**实际可见项取决于 sysfs 是否导出**，目标平台兆芯 `zhaoxin_cputemp` 仅提供温度，无传感器时优雅降级，不影响其它页面。
 - **GPU 页**：2×2 网格 + 底部条形布局（利用率 / 核心频率 / 温度 / 风扇转速 / 专用 GPU 内存 / 共享 GPU 内存），各图标题右侧显示**实时采样值**而非写死的量程上限；频率/温度/风扇采用「窗口峰值 ×1.15」动态纵轴量程，避免低幅数据被压成贴底平线。GPU 编号按「连接显示器的卡排 GPU 0、核显排 GPU 1」（依据 `/sys/class/drm/cardN-*/status = connected`）。采集兼容兆芯 `sysdbg.0/gpu_static_info`、通用 sysfs 与 `nvidia-smi`；无实时遥测时优雅降级并保留型号与共享显存显示。
-- **右键上下文菜单**：四类右键菜单（侧栏/详情/CPU 绘图区/图形摘要）统一在顶层渲染，打开瞬间读取光标位置后**固定定位**（不随光标移动漂移，避免划过菜单项时误触），贴近右/下边界时自动翻转保证完整可见；菜单静态阴影与蒙层防穿透。
+- **右键上下文菜单**：四类右键菜单（侧栏/详情/CPU 绘图区/图形摘要）统一在顶层渲染，打开瞬间读取光标位置后**固定定位**（不随光标移动漂移，避免划过菜单项时误触），贴近右/下边界时自动翻转保证完整可见；不绘制阴影（规避 tiny-skia 脏矩形阴影叠加缺陷），仅以 1px 浅灰边框分隔层次，顶层蒙层防穿透。
 - **任务栏信息展示面板**（`taskbar_panel`）：停靠屏幕底部的紧凑信息条，实时显示 CPU / 内存 / Swap / 磁盘占用与网络上下行速率；右键菜单可切换各项显示、调整刷新间隔、呼出主程序与选项。通过「选项」菜单开关，随主程序自启。窗口以 X11 `override_redirect` 创建（绕过窗口管理器映射，不进 `_NET_CLIENT_LIST`），任务栏不将其识别为普通窗口——无窗口按钮、无默认齿轮图标、无悬停预览。
 - **剪贴板历史**（`clipboard_history`）：X11 `CLIPBOARD` 后台采集（`Super+V` 全局热键呼出/收起，与原版 Win+V 语义一致），**面板跟随光标弹出**（光标为左上角锚点，越界自动翻转保证完整可见；点击面板外或按 Esc 收起），最多 50 条、80 ms 合并去重、全历史重排序、四类内容（文本/图片/文件/链接），真实图片缩略图（72×44 / 168×54 等比缩放）、SVG 图标，选中条目原格式粘回；提供**两种面板样式**（Win10 原生精简 380×560 单列灰底 70px 行 / 增强版 648×440 三列 186×110 卡片 + 5 分类页签 + 搜索 + 状态栏 + 数字徽章），对齐 [winv-clipboard](https://github.com/lockingxp/winv-clipboard)（Python 版 Win10 风格剪贴板，GTK3/X11 零第三方依赖）尺寸与配色，可在设置内切换。采集采用「`CLIPBOARD` owner 变化即时抓取 + 每约 3 秒主动 `TARGETS→UTF8_STRING` 轮询 + 内容 hash 去重」，兼容 UKUI 剪贴板代理长期持有固定 owner 窗口导致复制时不换 owner 的场景，新复制内容始终能被入库。面板头部「⚙ 设置」入口提供与 Python 版一致的完整配置：界面样式、全局快捷键、历史上限、历史策略三选一（保存磁盘 / 仅本次会话 / 隐私模式，互斥）、重启清空、自动清除分钟、排除应用（WM_CLASS）、登录自启，即时写回主配置。**默认启用**（占有 Win+V 热键），可经「选项」菜单或设置视图关闭（关闭时热键随连接释放）。
-- **系统托盘图标**：SNI（StatusNotifierItem / D-Bus）协议，零新依赖实现。图标为**方形槽动态液位位图**（对标 Win10 真机截图：方形内凹槽、内部按 CPU 占用率从底部向上填充，未填充区灰底竖条纹），液位随 CPU 占用连续变化、颜色按负载分级（蓝 <70% / 黄 70–90% / 红 >90%，阈值对齐微软官方 Sysinternals Process Explorer）；提供 16/22/32 三档尺寸，负载变化时发 `NewIcon` 信号通知宿主重绘；悬浮提示实时显示 CPU / 内存占用；单击激活并置前主窗口。可经「选项 → 系统托盘图标」开关。
+- **系统托盘图标**：SNI（StatusNotifierItem / D-Bus）协议，零新依赖实现。图标为**12×13 点阵槽负载位图**（逐像素对标 Win10 真机通知区域图标：上/左 `#808080` 暗边、下/右 `#FFFFFF` 亮边，内部 10×11 未填充区为 `#414851` 灰底 + 2×2 间距 `#131E2B` 点阵，5 列 × 4 行；16×16 槽位内整体偏下 1px，按整数倍缩放输出 16/22/32 三档），填充从底部升起、颜色按负载分级（蓝 <70%，取样 `#57C0FF`；黄 70%~<90%，`#B87700`；红 ≥90%，`#DA4453`）；CPU 变化 ≥1% 发 `NewIcon`、CPU 或内存变化 ≥1% 发 `NewToolTip`；悬浮提示实时显示 CPU / 内存占用，单击激活并置前主窗口。可经「选项 → 系统托盘图标」开关。
 - **默认页面**：「选项」菜单可设置启动时的默认页面（进程 / 性能 / 服务 / 用户 / 历史），写入 `startup_page` 持久化。
 - **热键**：`Ctrl+Shift+Esc` 全局唤出主程序（对齐 Win10；未运行时启动、已运行时置前），经 UKUI 自定义快捷键（dconf `/org/ukui/desktop/keybindings/`）注册；`Super+V`（Win+V）呼出剪贴板历史面板，由剪贴板采集线程以 `grab_key` 注册（含大小写/数字/滚动锁 8 组合，`clipboard_history` 默认 `true` 即占有热键）。
 - **诊断子命令**：`win10taskmon diagnose` 只读输出 CPU 身份、内核配置、传感器清单、lockdown/MSR 状态。
@@ -36,9 +36,9 @@ cargo test                   # 单元测试
 cargo clippy -- -D warnings  # 静态检查
 ```
 
-### Linux 目标机回归（`ui-polish` 分支必跑）
+### Linux 目标机回归（必跑）
 
-`ui-polish` 分支按 `cfg(unix)` / `cfg(windows)` 拆分了平台分层，Windows 侧仅用于本机外观预览；完整单元测试与 release 产物需在 Linux 目标机执行：
+本项目按 `cfg(unix)` / `cfg(windows)` 拆分了平台分层，Windows 侧仅用于本机外观预览；完整单元测试与 release 产物需在 Linux 目标机执行：
 
 ```bash
 cd win10taskmon
@@ -85,7 +85,7 @@ proc_tree = false            # 进程页树形显示（默认关闭）
 startup_page = processes     # 启动默认页面：processes/performance/services/users/history
 show_cpu_temp = false        # CPU 温度显示（温度曲线 + 每核温度标注，右键菜单同开关）
 taskbar_panel = false        # 任务栏信息展示面板（override_redirect，不占窗口列表）
-tray_icon = true             # 系统托盘图标（SNI 方形液位动态填充）
+tray_icon = true             # 系统托盘图标（SNI 12×13 点阵负载三色）
 clipboard_history = true     # 剪贴板历史（默认启用，注册 Super+V 热键）
 clipboard_privacy = false    # 剪贴板隐私模式（不记录）
 clipboard_exclude_apps =     # 不采集的 WM_CLASS 列表（逗号分隔）
@@ -147,7 +147,7 @@ src/
 ├── config.rs          配置（key = value，无第三方依赖）
 ├── diagnose.rs        只读诊断子命令
 ├── tray.rs            系统托盘图标（SNI / D-Bus 零依赖服务端）
-├── tray_icon.rs       托盘方形液位位图渲染（随 CPU 占用升降+变色）
+├── tray_icon.rs       托盘 12×13 点阵负载位图渲染（蓝/黄/红三色，整数倍缩放）
 ├── dbus_wire.rs       D-Bus 复合类型线格式编解码（绝对偏移对齐）
 ├── core/
 │   ├── metric.rs      MetricPoint / Snapshot / MetricSource trait / SensorKind

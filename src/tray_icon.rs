@@ -1,4 +1,4 @@
-//! 托盘图标位图渲染：方形槽内按 CPU 占用动态填充"液位"，颜色随负载分级。
+//! 托盘图标位图渲染：12×13 点阵槽内按 CPU 占用从底部填充，颜色随负载分级。
 //!
 //! 几何逐像素对标**本机真实 Win10 任务管理器通知区域图标**（2026-12-26
 //! 实机取样，100% DPI）：12×13 逻辑像素模板——上/左 `#808080` 暗边、
@@ -29,10 +29,9 @@ pub enum LoadLevel {
 impl LoadLevel {
     /// 按占用百分比（0~100）分级。
     ///
-    /// 阈值 **< 70% 蓝 / 70% ~ 90% 黄 / > 90% 红**，沿用微软官方
-    /// Sysinternals Process Explorer 的 CPU 占用着色阈值（这是 Windows 生态中
-    /// 唯一有官方文档背书的绿黄红阈值）；低负载色由绿改为蓝，对齐用户
-    /// 指定的对标截图（方形图标内蓝色动态填充）。
+    /// 阈值 **< 70% 蓝 / 70% ~ <90% 黄 / ≥90% 红**，沿用微软官方
+    /// Sysinternals Process Explorer 的 CPU 占用着色阈值；低负载色由绿改为
+    /// 真机取样蓝 `#57C0FF`，对齐 Win10 通知区域图标。
     pub fn of(cpu_pct: f32) -> Self {
         let p = if cpu_pct.is_finite() { cpu_pct.clamp(0.0, 100.0) } else { 0.0 };
         if p >= 90.0 {
@@ -49,7 +48,7 @@ impl LoadLevel {
     /// 低负载蓝 `#57C0FF` 为**真机 Win10 托盘图标逐像素取样值**（1:1 还原）；
     /// 中/高负载黄 `#B87700`、红 `#DA4453` 沿用三色规则，在浅色（#FFFFFF）
     /// 与深色（#313233）面板上均满足 WCAG 非文本对比度 3:1。
-    /// 低负载蓝在纯白底上对比度约 1.9:1（Win10 原色即如此），但液位高度与
+    /// 低负载蓝在纯白底上对比度约 1.9:1（Win10 原色即如此），但填充高度与
     /// 点阵格栅已提供非颜色冗余编码，满足无障碍要求。
     fn color(self) -> [u8; 4] {
         match self {
@@ -141,7 +140,7 @@ pub fn render_cpu_icon(cpu_pct: f32, size: u32) -> Bitmap {
     let pct = if cpu_pct.is_finite() { cpu_pct.clamp(0.0, 100.0) } else { 0.0 };
 
     let inner_h = GRID_H - 2;
-    // 液位高度：与占用率线性单调（0% → 0 行，100% → 全内容区）
+    // 填充高度：与占用率线性单调（0% → 0 行，100% → 全内容区）
     let filled_h = (((pct / 100.0) * inner_h as f32).round() as u32).min(inner_h);
     let empty_h = inner_h - filled_h;
 
@@ -239,7 +238,7 @@ mod tests {
         let draw_w = (GRID_W * scale).min(size);
         let draw_h = (GRID_H * scale).min(size);
         let ox = (size - draw_w) / 2;
-        let oy = (size - draw_h + 1) / 2;
+        let oy = (size - draw_h).div_ceil(2);
         (ox + cx * scale + scale / 2, oy + cy * scale + scale / 2)
     }
 
@@ -305,7 +304,8 @@ mod tests {
     #[test]
     fn test_empty_area_has_dot_grid_texture() {
         let b = render_cpu_icon(50.0, 22);
-        let scale = (22 / 16).max(1);
+        // 22px 槽位采用 1× 整数倍绘制，相邻逻辑格中心应相距 1px
+        assert_eq!(cell_pos(22, 1, 1).0 - cell_pos(22, 0, 1).0, 1);
         let (mut base, mut dot) = (0, 0);
         // 逻辑内容区 y∈[1,12)；50% → filled_h=6，empty_h=5，点阵区 iy∈[0,5)
         for iy in 0..5 {
@@ -318,7 +318,6 @@ mod tests {
                 }
             }
         }
-        assert_eq!(scale, 1);
         assert!(base > 0, "未填充区应有底灰");
         assert!(dot > 0, "未填充区应有 2×2 点阵");
     }
@@ -384,7 +383,7 @@ mod tests {
         }
     }
 
-    /// 负载越高，全不透明主色像素单调递增（保证液位+颜色双重编码有效，
+    /// 负载越高，全不透明主色像素单调递增（保证填充高度+颜色双重编码有效，
     /// 也满足 KDE HIG「不要只靠颜色表达状态」的无障碍要求）。
     #[test]
     fn test_opaque_main_pixels_monotonic_in_load() {
@@ -432,7 +431,7 @@ mod tests {
 
     #[test]
     fn test_shape_still_changes_in_high_load_range() {
-        // 无障碍要求：形状（液位）须在**整个 0~100% 区间**单调变化，
+        // 无障碍要求：形状（填充高度）须在**整个 0~100% 区间**单调变化，
         // 不能在 80% 以上饱和到只剩颜色可区分（KDE HIG）。
         for size in [16u32, 22, 32] {
             let seq: Vec<usize> = [70.0f32, 75.0, 80.0, 85.0, 90.0, 95.0, 100.0]
