@@ -239,7 +239,7 @@ mod tests {
         let draw_w = (GRID_W * scale).min(size);
         let draw_h = (GRID_H * scale).min(size);
         let ox = (size - draw_w) / 2;
-        let oy = (size - draw_h + 1) / 2;
+        let oy = (size - draw_h).div_ceil(2);
         (ox + cx * scale + scale / 2, oy + cy * scale + scale / 2)
     }
 
@@ -305,7 +305,7 @@ mod tests {
     #[test]
     fn test_empty_area_has_dot_grid_texture() {
         let b = render_cpu_icon(50.0, 22);
-        let scale = (22 / 16).max(1);
+        let scale = 1;
         let (mut base, mut dot) = (0, 0);
         // 逻辑内容区 y∈[1,12)；50% → filled_h=6，empty_h=5，点阵区 iy∈[0,5)
         for iy in 0..5 {
