@@ -189,6 +189,10 @@ pub enum Message {
     SensorSelected(Option<String>),
     /// 打开/切换下拉菜单（再点同一项则关闭）
     MenuOpened(MenuKind),
+    /// 鼠标悬停折叠菜单项：自动展开对应子菜单（不 toggle）
+    MenuHover(MenuKind),
+    /// 鼠标移入父菜单普通项：收起当前展开的级联子菜单
+    SubmenuHoverClose,
     /// 关闭所有下拉菜单（点击菜单外区域）
     MenuClosed,
     /// 查看 → 立即刷新（不等待采样周期，立即取一次快照）
@@ -703,6 +707,19 @@ impl App {
                     self.ctx_pos = iced::Point::new(cx, cy);
                 }
                 self.menu_open = next;
+                Task::none()
+            }
+            Message::MenuHover(kind) => {
+                // 悬停折叠项自动展开对应子菜单（父菜单保持显示）。
+                // 与 MenuOpened 不同：只设置、不 toggle，避免悬停时反复开合。
+                self.menu_open = Some(kind);
+                Task::none()
+            }
+            Message::SubmenuHoverClose => {
+                // 鼠标移入父菜单其它普通项时收起子菜单，回到父菜单
+                if let Some(parent) = self.menu_open.and_then(parent_of_submenu) {
+                    self.menu_open = Some(parent);
+                }
                 Task::none()
             }
             Message::MenuClosed => {
@@ -1517,6 +1534,19 @@ impl App {
             .into()
     }
 
+    /// 按菜单种类返回对应下拉菜单内容（供级联叠加复用）
+    fn dropdown_for(&self, kind: MenuKind) -> iced::Element<'_, Message> {
+        match kind {
+            MenuKind::File => self.file_menu(),
+            MenuKind::Refresh => self.refresh_menu(),
+            MenuKind::UpdateSpeed => self.update_speed_menu(),
+            MenuKind::Options => self.options_menu(),
+            MenuKind::StartupPage => self.startup_page_menu(),
+            MenuKind::About => self.about_menu(),
+            _ => iced::widget::Space::new().width(0.0).height(0.0).into(),
+        }
+    }
+
     fn view(&self) -> Element<'_, Message> {
         // 性能页图形摘要视图（大图右键进入）：白底单图无统计区
         if self.graph_summary {
@@ -1565,31 +1595,67 @@ impl App {
 
         // 顶部下拉菜单叠加在整页之上（stack 叠层，不影响布局高度）；
         // 右键菜单在打开时的点击位置展开并固定，触碰边缘时翻转。
-        let dropdown: Option<iced::Element<'_, Message>> = match self.menu_open {
-            Some(MenuKind::File) => Some(self.file_menu()),
-            Some(MenuKind::Refresh) => Some(self.refresh_menu()),
-            Some(MenuKind::UpdateSpeed) => Some(self.update_speed_menu()),
-            Some(MenuKind::Options) => Some(self.options_menu()),
-            Some(MenuKind::StartupPage) => Some(self.startup_page_menu()),
-            Some(MenuKind::About) => Some(self.about_menu()),
-            _ => None,
-        };
-        let pos = dropdown_position(self.menu_open.unwrap_or(MenuKind::File));
+        // 级联子菜单（StartupPage / UpdateSpeed）打开时，父菜单与子菜单同时显示，
+        // 子菜单紧贴父菜单右缘（重叠 2px）、与所属菜单行纵向对齐。
+        let dropdown_layers: Vec<(iced::Element<'_, Message>, (f32, f32))> =
+            match self.menu_open {
+                Some(sub @ (MenuKind::StartupPage | MenuKind::UpdateSpeed)) => {
+                    let mut layers = Vec::new();
+                    if let Some(parent) = parent_of_submenu(sub) {
+                        layers.push((self.dropdown_for(parent), dropdown_position(parent)));
+                    }
+                    layers.push((self.dropdown_for(sub), dropdown_position(sub)));
+                    layers
+                }
+                Some(kind) => vec![(self.dropdown_for(kind), dropdown_position(kind))],
+                None => Vec::new(),
+            };
         let ctx_menu = match self.menu_open {
             Some(MenuKind::ProcessCtx) => Some(process::ctx_menu(self)),
             _ => perf::floating_ctx_menu(self),
         };
-        let base: Element<'_, Message> = match (dropdown, ctx_menu) {
-            (Some(dropdown), _) => stack![
+        let base: Element<'_, Message> = if !dropdown_layers.is_empty() {
+            let mut s = stack![
                 page,
                 // 全窗蒙层：点菜单外任何位置（含按钮/曲线）都立即收起；
                 // 菜单本体位于更上层，点菜单项不会被蒙层截获
                 dismiss_layer(),
-                // 紧贴菜单栏底部（菜单栏高 20px），横向对齐所属菜单按钮
-                container(dropdown)
+            ];
+            for (dropdown, pos) in dropdown_layers {
+                s = s.push(
+                    container(dropdown)
+                        .padding(iced::Padding {
+                            top: pos.0,
+                            left: pos.1,
+                            ..Default::default()
+                        })
+                        .width(Fill)
+                        .height(Fill)
+                        .align_x(iced::alignment::Horizontal::Left)
+                        .align_y(iced::alignment::Vertical::Top),
+                );
+            }
+            s.into()
+        } else if let Some((ctx, menu_h)) = ctx_menu {
+            // 固定位置展开：默认右下，触碰右/下边界则向左/上翻转
+            let menu_w = 180.0;
+            let x = if self.ctx_pos.x + menu_w > self.win_size.width {
+                (self.ctx_pos.x - menu_w).max(0.0)
+            } else {
+                self.ctx_pos.x.max(0.0)
+            };
+            let y = if self.ctx_pos.y + menu_h > self.win_size.height {
+                (self.ctx_pos.y - menu_h).max(0.0)
+            } else {
+                self.ctx_pos.y.max(0.0)
+            };
+            stack![
+                page,
+                dismiss_layer(),
+                container(ctx)
                     .padding(iced::Padding {
-                        top: pos.0,
-                        left: pos.1,
+                        top: y,
+                        left: x,
                         ..Default::default()
                     })
                     .width(Fill)
@@ -1597,37 +1663,9 @@ impl App {
                     .align_x(iced::alignment::Horizontal::Left)
                     .align_y(iced::alignment::Vertical::Top),
             ]
-            .into(),
-            (None, Some((ctx, menu_h))) => {
-                // 固定位置展开：默认右下，触碰右/下边界则向左/上翻转
-                let menu_w = 180.0;
-                let x = if self.ctx_pos.x + menu_w > self.win_size.width {
-                    (self.ctx_pos.x - menu_w).max(0.0)
-                } else {
-                    self.ctx_pos.x.max(0.0)
-                };
-                let y = if self.ctx_pos.y + menu_h > self.win_size.height {
-                    (self.ctx_pos.y - menu_h).max(0.0)
-                } else {
-                    self.ctx_pos.y.max(0.0)
-                };
-                stack![
-                    page,
-                    dismiss_layer(),
-                    container(ctx)
-                        .padding(iced::Padding {
-                            top: y,
-                            left: x,
-                            ..Default::default()
-                        })
-                        .width(Fill)
-                        .height(Fill)
-                        .align_x(iced::alignment::Horizontal::Left)
-                        .align_y(iced::alignment::Vertical::Top),
-                ]
-                .into()
-            }
-            (None, None) => page,
+            .into()
+        } else {
+            page
         };
         self.with_spin_banner(with_toast(&self.toast, base))
     }
@@ -1874,10 +1912,7 @@ impl App {
     fn refresh_menu(&self) -> iced::Element<'_, Message> {
         menu_panel(vec![
             menu_item(t("立即刷新", "Refresh now"), Message::RefreshNow),
-            menu_item_submenu(
-                t("更新速度", "Update speed"),
-                Message::MenuOpened(MenuKind::UpdateSpeed),
-            ),
+            menu_item_submenu(t("更新速度", "Update speed"), MenuKind::UpdateSpeed),
         ])
     }
 
@@ -1889,7 +1924,7 @@ impl App {
             } else {
                 self.config.paused
             };
-            menu_item_checked(label, Message::RefreshRateSelected(ms), checked)
+            menu_item_checked_sub(label, Message::RefreshRateSelected(ms), checked)
         };
         menu_panel(vec![
             item(t("高 (0.25 秒)", "High (0.25 sec)"), Some(250)),
@@ -1914,10 +1949,7 @@ impl App {
                 Message::TaskbarPanelToggled(!self.config.taskbar_panel),
                 self.config.taskbar_panel,
             ),
-            menu_item_submenu(
-                t("设置默认选项卡", "Set default tab"),
-                Message::MenuOpened(MenuKind::StartupPage),
-            ),
+            menu_item_submenu(t("设置默认选项卡", "Set default tab"), MenuKind::StartupPage),
             menu_separator(),
             menu_item_checked(
                 t("剪贴板历史", "Clipboard history"),
@@ -1949,7 +1981,7 @@ impl App {
             Page::ALL
                 .iter()
                 .map(|p| {
-                    menu_item_checked(
+                    menu_item_checked_sub(
                         p.title(),
                         Message::StartupPageSelected(*p),
                         *p == current,
@@ -2094,6 +2126,15 @@ pub const VIEW_UPDATE_SPEED_ROW: usize = 1;
 /// 顶级下拉菜单位置（top, left）。
 /// 子菜单的纵向坐标由所属菜单的行索引与菜单项高度常量推算，
 /// 重排菜单项或增删分隔线时只需同步行索引常量，避免硬编码像素错位。
+/// 级联子菜单所属的父菜单：悬停展开子菜单时父菜单须保持显示。
+fn parent_of_submenu(kind: MenuKind) -> Option<MenuKind> {
+    match kind {
+        MenuKind::StartupPage => Some(MenuKind::Options),
+        MenuKind::UpdateSpeed => Some(MenuKind::Refresh),
+        _ => None,
+    }
+}
+
 fn dropdown_position(kind: MenuKind) -> (f32, f32) {
     const MENU_TOP: f32 = 20.0; // 菜单栏高 20px
     const BORDER: f32 = 1.0; // menu_panel_style 1px 边框
@@ -2384,36 +2425,75 @@ fn menu_separator() -> iced::Element<'static, Message> {
 }
 
 /// 带右侧级联箭头（▸）的菜单项，用于「设置默认选项卡」「更新速度」等子菜单入口。
-fn menu_item_submenu(label: &str, msg: Message) -> iced::Element<'static, Message> {
-    button(
-        row![
-            text(label.to_string()).size(12).font(UI_FONT),
-            Space::new().width(Fill),
-            text("▸".to_string()).size(11).font(UI_FONT),
-        ]
-        .align_y(iced::alignment::Vertical::Center),
+/// 带子菜单的折叠菜单项：鼠标悬停即自动展开（对齐 Win10 级联行为），
+/// 点击行为保持一致；`submenu` 为要展开的子菜单种类。
+fn menu_item_submenu(label: &str, submenu: MenuKind) -> iced::Element<'static, Message> {
+    mouse_area(
+        button(
+            row![
+                text(label.to_string()).size(12).font(UI_FONT),
+                Space::new().width(Fill),
+                text("▸".to_string()).size(11).font(UI_FONT),
+            ]
+            .align_y(iced::alignment::Vertical::Center),
+        )
+        .padding([5, 12])
+        .width(Fill)
+        .height(MENU_ITEM_H)
+        .on_press(Message::MenuHover(submenu))
+        .style(menu_item_style),
     )
-    .padding([5, 12])
-    .width(Fill)
-    .height(MENU_ITEM_H)
-    .on_press(msg)
-    .style(menu_item_style)
+    .on_enter(Message::MenuHover(submenu))
     .into()
 }
 
-/// 普通菜单项
+/// 普通菜单项（悬停时收起已展开的级联子菜单）
 fn menu_item(label: &str, msg: Message) -> iced::Element<'static, Message> {
-    button(text(label.to_string()).size(12).font(UI_FONT))
+    mouse_area(
+        button(text(label.to_string()).size(12).font(UI_FONT))
+            .padding([5, 12])
+            .width(Fill)
+            .height(MENU_ITEM_H)
+            .on_press(msg)
+            .style(menu_item_style),
+    )
+    .on_enter(Message::SubmenuHoverClose)
+    .into()
+}
+
+/// 带勾选标记的菜单项（父菜单 / 右键菜单）：悬停即收起已展开的级联子菜单
+fn menu_item_checked(
+    label: &str,
+    msg: Message,
+    checked: bool,
+) -> iced::Element<'static, Message> {
+    mouse_area(
+        button(
+            row![
+                text(if checked { "✓" } else { " " }.to_string())
+                    .size(12)
+                    .font(UI_FONT),
+                iced::widget::Space::new().width(8),
+                text(label.to_string()).size(12).font(UI_FONT),
+            ]
+            .spacing(0),
+        )
         .padding([5, 12])
         .width(Fill)
         .height(MENU_ITEM_H)
         .on_press(msg)
-        .style(menu_item_style)
-        .into()
+        .style(menu_item_style),
+    )
+    .on_enter(Message::SubmenuHoverClose)
+    .into()
 }
 
-/// 带勾选标记的菜单项（刷新时间当前档 / 右键菜单选项）
-fn menu_item_checked(label: &str, msg: Message, checked: bool) -> iced::Element<'static, Message> {
+/// 级联子菜单内部的勾选选项：悬停不收起子菜单本身
+fn menu_item_checked_sub(
+    label: &str,
+    msg: Message,
+    checked: bool,
+) -> iced::Element<'static, Message> {
     button(
         row![
             text(if checked { "✓" } else { " " }.to_string())
@@ -2851,5 +2931,14 @@ mod tests {
         std::fs::write(dir.join("777/stat"), stat).unwrap();
         assert_eq!(proc_starttime(777, &dir), Some(12345));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 级联子菜单与父菜单映射正确：悬停展开时父菜单须保持显示
+    #[test]
+    fn test_submenu_parent_mapping() {
+        assert_eq!(parent_of_submenu(MenuKind::StartupPage), Some(MenuKind::Options));
+        assert_eq!(parent_of_submenu(MenuKind::UpdateSpeed), Some(MenuKind::Refresh));
+        assert_eq!(parent_of_submenu(MenuKind::Options), None);
+        assert_eq!(parent_of_submenu(MenuKind::File), None);
     }
 }
