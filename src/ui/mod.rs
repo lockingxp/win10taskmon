@@ -41,7 +41,7 @@ pub struct SpinBanner {
     pub body: String,
     pub pid: Option<u32>,
 }
-use crate::core::metric::{collect_all, Snapshot};
+use crate::core::metric::{collect_all, Snapshot, BYTES_PER_GB, BYTES_PER_MB};
 use crate::core::ring::RingBuffer;
 use crate::taskbar;
 
@@ -128,11 +128,13 @@ pub enum ProcSortKey {
 pub enum MenuKind {
     /// 文件菜单（以管理员身份运行 / 退出）
     File,
-    /// 查看 → 刷新时间子菜单
+    /// 查看菜单（立即刷新 / 更新速度 ▸）
     Refresh,
-    /// 选项菜单（精简模式视图）
+    /// 查看 → 更新速度子菜单（高 / 正常 / 低 / 暂停）
+    UpdateSpeed,
+    /// 选项菜单（原生视图组 → 分隔线 → 复刻扩展组）
     Options,
-    /// 选项 → 打开时默认页面子菜单
+    /// 选项 → 设置默认选项卡子菜单
     StartupPage,
     /// CPU 页绘图区右键菜单（整体利用率 / 逻辑处理器 / 内核时间）
     CpuCtx,
@@ -177,7 +179,9 @@ pub enum Message {
     MenuOpened(MenuKind),
     /// 关闭所有下拉菜单（点击菜单外区域）
     MenuClosed,
-    /// 刷新时间选择：None = 暂停，Some(毫秒) = 采样间隔
+    /// 查看 → 立即刷新（不等待采样周期，立即取一次快照）
+    RefreshNow,
+    /// 查看 → 更新速度选择：None = 暂停，Some(毫秒) = 采样间隔
     RefreshRateSelected(Option<u64>),
     /// 文件 → 退出
     ExitRequested,
@@ -686,6 +690,16 @@ impl App {
                 self.menu_open = None;
                 Task::none()
             }
+            Message::RefreshNow => {
+                self.menu_open = None;
+                let enable_hwmon = self.config.enable_hwmon;
+                Task::perform(
+                    async move {
+                        collect_all(&mut crate::collectors::build_sources(enable_hwmon))
+                    },
+                    |snap| Message::Tick(Box::new(snap)),
+                )
+            }
             Message::RefreshRateSelected(rate) => {
                 match rate {
                     Some(ms) => {
@@ -927,10 +941,12 @@ impl App {
         }
         self.hist
             .mem_used
-            .push(snap.memory.used_bytes() as f32 / 1e9);
-        // Swap 已用（GB）：无 Swap 时恒 0，曲线平线
+            .push(snap.memory.used_bytes() as f32 / BYTES_PER_GB as f32);
+        // Swap 已用（GB，1024 进制对齐 Win10）：无 Swap 时恒 0，曲线平线
         self.hist.swap_used.push(
-            (snap.memory.swap_total_bytes.saturating_sub(snap.memory.swap_free_bytes)) as f32 / 1e9,
+            (snap.memory.swap_total_bytes.saturating_sub(snap.memory.swap_free_bytes))
+                as f32
+                / BYTES_PER_GB as f32,
         );
         // GPU 0 多图指标（无 GPU/读不到时平线 0）
         let gpu = snap.gpus.first();
@@ -950,7 +966,7 @@ impl App {
             .gpu_vram
             .push(gpu.and_then(|g| g.mem_used_mb).unwrap_or(0.0) as f32);
         // 共享 GPU 内存（核显占用系统内存：以系统已用内存作为口径）
-        let shared_mb = snap.memory.used_bytes() as f32 / 1_000_000.0;
+        let shared_mb = snap.memory.used_bytes() as f32 / BYTES_PER_MB as f32;
         self.hist.gpu_shared.push(shared_mb);
         // 多盘历史：先同步数量再推入（USB 热插增减）
         self.hist.ensure_disk_buffers(snap.disks.len());
@@ -1226,23 +1242,12 @@ impl App {
         let dropdown: Option<iced::Element<'_, Message>> = match self.menu_open {
             Some(MenuKind::File) => Some(self.file_menu()),
             Some(MenuKind::Refresh) => Some(self.refresh_menu()),
+            Some(MenuKind::UpdateSpeed) => Some(self.update_speed_menu()),
             Some(MenuKind::Options) => Some(self.options_menu()),
             Some(MenuKind::StartupPage) => Some(self.startup_page_menu()),
             _ => None,
         };
-        // 下拉菜单位置（top, left）：菜单栏高 20；按钮宽约 52（文件）/53（选项）
-        let pos: (f32, f32) = match self.menu_open {
-            Some(MenuKind::File) => (20.0, 4.0),
-            Some(MenuKind::Options) => (20.0, 56.0),
-            Some(MenuKind::Refresh) => (20.0, 109.0),
-            // 子菜单：在“选项”菜单右侧级联展开
-            Some(MenuKind::StartupPage) => (
-                // “打开时默认页面”现为选项菜单第 7 项（0 起索引 6）
-                20.0 + 1.0 + MENU_PAD + 6.0 * (MENU_ITEM_H + MENU_GAP),
-                56.0 + 200.0 - 2.0,
-            ),
-            _ => (20.0, 4.0),
-        };
+        let pos = dropdown_position(self.menu_open.unwrap_or(MenuKind::File));
         let ctx_menu = perf::floating_ctx_menu(self);
         let base: Element<'_, Message> = match (dropdown, ctx_menu) {
             (Some(dropdown), _) => stack![
@@ -1447,8 +1452,19 @@ impl App {
         )
     }
 
-    /// 查看 → 刷新时间子菜单：高 0.25 秒 / 正常 1 秒 / 低 4 秒 / 暂停
+    /// 查看菜单：对齐 Win10「立即刷新 / 更新速度 ▸」的级联结构
     fn refresh_menu(&self) -> iced::Element<'_, Message> {
+        menu_panel(vec![
+            menu_item(t("立即刷新", "Refresh now"), Message::RefreshNow),
+            menu_item_submenu(
+                t("更新速度", "Update speed"),
+                Message::MenuOpened(MenuKind::UpdateSpeed),
+            ),
+        ])
+    }
+
+    /// 查看 → 更新速度子菜单：高 0.25 秒 / 正常 1 秒 / 低 4 秒 / 暂停
+    fn update_speed_menu(&self) -> iced::Element<'_, Message> {
         let item = |label: &str, ms: Option<u64>| {
             let checked = if let Some(ms) = ms {
                 !self.config.paused && self.config.sample_interval_ms == ms
@@ -1457,20 +1473,19 @@ impl App {
             };
             menu_item_checked(label, Message::RefreshRateSelected(ms), checked)
         };
-        menu_panel(
-            vec![
-                item(t("高 (0.25 秒)", "High (0.25 sec)"), Some(250)),
-                item(t("正常 (1 秒)", "Normal (1 sec)"), Some(1000)),
-                item(t("低 (4 秒)", "Low (4 sec)"), Some(4000)),
-                item(t("暂停", "Pause"), None),
-            ],
-        )
+        menu_panel(vec![
+            item(t("高 (0.25 秒)", "High (0.25 sec)"), Some(250)),
+            item(t("正常 (1 秒)", "Normal (1 sec)"), Some(1000)),
+            item(t("低 (4 秒)", "Low (4 sec)"), Some(4000)),
+            item(t("暂停", "Pause"), None),
+        ])
     }
 
-    /// 选项菜单：精简模式视图 + 任务栏信息窗（真实 Win10 项 + 扩展项）
+    /// 选项菜单：按「原生视图组 → 分隔线 → 复刻扩展组」重排分组。
+    /// 原生语义组：精简模式视图 / 任务栏信息窗 / 设置默认选项卡 ▸（对齐 Win10 同名项）；
+    /// 扩展功能组：剪贴板历史 / 系统托盘图标 / 核心独占告警 / 显示进程树。
     fn options_menu(&self) -> iced::Element<'_, Message> {
-        menu_panel(
-            vec![
+        menu_panel(vec![
             menu_item_checked(
                 t("精简模式视图", "Summary view"),
                 Message::CompactToggled(!self.config.compact),
@@ -1481,6 +1496,11 @@ impl App {
                 Message::TaskbarPanelToggled(!self.config.taskbar_panel),
                 self.config.taskbar_panel,
             ),
+            menu_item_submenu(
+                t("设置默认选项卡", "Set default tab"),
+                Message::MenuOpened(MenuKind::StartupPage),
+            ),
+            menu_separator(),
             menu_item_checked(
                 t("剪贴板历史", "Clipboard history"),
                 Message::ClipboardToggled(!self.config.clipboard_history),
@@ -1501,9 +1521,7 @@ impl App {
                 Message::TreeToggled(!self.config.proc_tree),
                 self.config.proc_tree,
             ),
-            menu_item(t("打开时默认页面", "Default page on startup"), Message::MenuOpened(MenuKind::StartupPage)),
-        ],
-        )
+        ])
     }
 
     /// 打开时默认页面子菜单（选项 → 打开时默认页面）
@@ -1645,8 +1663,44 @@ pub const MENU_ITEM_H: f32 = 26.0;
 pub const MENU_PAD: f32 = 4.0;
 /// 菜单项间距（px）。
 pub const MENU_GAP: f32 = 1.0;
+/// 顶级菜单面板宽度（px）。
+pub const MENU_PANEL_W: f32 = 200.0;
+/// 选项菜单「设置默认选项卡」的行索引（0 起），用于级联子菜单定位。
+pub const OPTIONS_DEFAULT_TAB_ROW: usize = 2;
+/// 查看菜单「更新速度」的行索引（0 起），用于级联子菜单定位。
+pub const VIEW_UPDATE_SPEED_ROW: usize = 1;
 
-/// 菜单面板样式（quad 绘制：白底 + 1px 边框 + 轻投影）。
+/// 顶级下拉菜单位置（top, left）。
+/// 子菜单的纵向坐标由所属菜单的行索引与菜单项高度常量推算，
+/// 重排菜单项或增删分隔线时只需同步行索引常量，避免硬编码像素错位。
+fn dropdown_position(kind: MenuKind) -> (f32, f32) {
+    const MENU_TOP: f32 = 20.0; // 菜单栏高 20px
+    const BORDER: f32 = 1.0; // menu_panel_style 1px 边框
+    const FILE_LEFT: f32 = 4.0;
+    const OPTIONS_LEFT: f32 = 56.0;
+    const VIEW_LEFT: f32 = 109.0;
+    let row_top = |row: usize| {
+        MENU_TOP + BORDER + MENU_PAD + row as f32 * (MENU_ITEM_H + MENU_GAP)
+    };
+    match kind {
+        MenuKind::File => (MENU_TOP, FILE_LEFT),
+        MenuKind::Options => (MENU_TOP, OPTIONS_LEFT),
+        MenuKind::Refresh => (MENU_TOP, VIEW_LEFT),
+        // 「设置默认选项卡」在选项菜单右侧级联展开（重叠 2px，与 Win10 一致）
+        MenuKind::StartupPage => (
+            row_top(OPTIONS_DEFAULT_TAB_ROW),
+            OPTIONS_LEFT + MENU_PANEL_W - 2.0,
+        ),
+        // 「更新速度」在查看菜单右侧级联展开
+        MenuKind::UpdateSpeed => (
+            row_top(VIEW_UPDATE_SPEED_ROW),
+            VIEW_LEFT + MENU_PANEL_W - 2.0,
+        ),
+        _ => (MENU_TOP, FILE_LEFT),
+    }
+}
+
+/// 菜单面板样式（白底 + 1px 浅灰边框，禁用阴影规避 tiny-skia 脏矩形叠加缺陷）。
 ///
 /// 说明：tiny-skia 渲染器按 stack 图层顺序逐层绘制（每层先 quads 再 primitives
 /// 最后文字），因此上层普通 container 的白底 quad 本来就会盖住下层页面的
@@ -1695,7 +1749,7 @@ pub fn dismiss_layer() -> iced::Element<'static, Message> {
         .into()
 }
 
-/// 菜单面板：白底容器 + 1px 浅灰边框 + 轻投影（quad 绘制，不透底）。
+/// 菜单面板：白底容器 + 1px 浅灰边框，不绘制阴影（规避 tiny-skia 脏矩形阴影叠加缺陷）。
 ///
 /// `heights` 为每项高度（与 button 布局严格一致），用于白底尺寸与
 /// 悬停高亮定位。`MENU_ITEM_H` 为普通项，分隔线为 1.0。
@@ -1707,9 +1761,43 @@ fn menu_panel<'a>(
         .fold(column![].spacing(MENU_GAP), |c, e| c.push(e));
     container(col)
         .padding(MENU_PAD)
-        .width(200)
+        .width(MENU_PANEL_W)
         .style(menu_panel_style)
         .into()
+}
+
+/// 菜单分组分隔线：1px 浅灰横线，上下各留 4px 空白（总高 9px）。
+fn menu_separator() -> iced::Element<'static, Message> {
+    let line = container(Space::new().width(Fill).height(1))
+        .width(Fill)
+        .height(1)
+        .style(|_| container::Style {
+            background: Some(iced::Background::Color(theme::DIVIDER)),
+            ..Default::default()
+        });
+    container(line)
+        .width(Fill)
+        .height(9)
+        .align_y(iced::alignment::Vertical::Center)
+        .into()
+}
+
+/// 带右侧级联箭头（▸）的菜单项，用于「设置默认选项卡」「更新速度」等子菜单入口。
+fn menu_item_submenu(label: &str, msg: Message) -> iced::Element<'static, Message> {
+    button(
+        row![
+            text(label.to_string()).size(12).font(UI_FONT),
+            Space::new().width(Fill),
+            text("▸".to_string()).size(11).font(UI_FONT),
+        ]
+        .align_y(iced::alignment::Vertical::Center),
+    )
+    .padding([5, 12])
+    .width(Fill)
+    .height(MENU_ITEM_H)
+    .on_press(msg)
+    .style(menu_item_style)
+    .into()
 }
 
 /// 普通菜单项

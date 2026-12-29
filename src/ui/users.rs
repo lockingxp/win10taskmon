@@ -5,6 +5,7 @@ use crate::i18n::t;
 use crate::tformat;
 use super::{graph::UI_FONT, theme, App, Message};
 use crate::collectors::users::{uid_to_name, UserSession};
+use crate::core::metric::BYTES_PER_MB;
 use iced::widget::{column, container, row, scrollable, text};
 use iced::{Element, Fill};
 
@@ -54,7 +55,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
         let cpu = uid.and_then(|u| cpu_by_uid.get(&u)).copied().unwrap_or(0.0);
         let mem = uid.and_then(|u| mem_by_uid.get(&u)).copied().unwrap_or(0);
         let mem_text = if mem > 0 {
-            format!("{:.1} MB", mem as f64 / 1e6)
+            format!("{:.1} MB", mem as f64 / BYTES_PER_MB)
         } else {
             "—".into()
         };
