@@ -6,8 +6,8 @@
 //! - 历史存储：`~/.local/share/win10taskmon/clipboard/` 下 index.jsonl
 //!   （手工 JSON 行，不引 serde）+ blobs/<id>.bin（内容按 hash 存放）；
 //! - 面板：Super+V 呼出，点击条目 = 原格式粘回（本模块充当 selection
-//!   owner 响应 SelectionRequest，再用 xdotool 发 Ctrl+V），支持固定、
-//!   删除、搜索、全部清除；
+//!   owner 响应 SelectionRequest，再用 XTest 直连 libXtst 注入 Ctrl+V），
+//!   支持固定、删除、搜索、全部清除；
 //! - 启停：主程序"选项 → 剪贴板历史"开关分别控制（与任务栏信息窗并列）。
 //!
 //! 组成：
@@ -17,6 +17,10 @@
 
 #[cfg(unix)]
 pub mod monitor;
+/// XTest 键盘注入（对标 Python 版 winv 的 x11.inject_ctrl_v）。
+/// dlopen libXtst → XTestFakeKeyEvent 注入 Ctrl+V，绕开 xdotool。
+#[cfg(unix)]
+pub mod xtest;
 /// Windows 外观预览：无 X11 采集线程，仅提供空实现（面板由独立进程手动启动）
 #[cfg(windows)]
 #[path = "monitor_win.rs"]

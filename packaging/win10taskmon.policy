@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+  "-//freedesktop//DTD polkit 1.0//EN"
+  "http://www.freedesktop.org/standards/polkit/1.0/policyconfig.dtd">
+<policyconfig>
+  <!--
+    win10taskmon "以超级用户身份运行" 策略。
+    对齐 Win10 任务管理器"以管理员身份运行"语义：允许本地已认证用户
+    在图形会话中提权重启本程序（解锁 DMI 硬件信息等需要 root 的采集）。
+    不开放给 remote 用户（allow_any=no），不开放给未认证会话
+    （allow_inactive=no），仅允许本地活跃/空闲会话管理员确认后放行。
+  -->
+  <action id="org.win10taskmon.run-as-admin">
+    <description>Run win10taskmon with administrator privileges</description>
+    <message>Authentication required to run win10taskmon as administrator</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_local>auth_admin_keep</allow_local>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <vendor>win10taskmon</vendor>
+    <icon_name>utilities-system-monitor</icon_name>
+  </action>
+</policyconfig>

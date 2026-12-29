@@ -21,7 +21,6 @@
 //!
 //! 若会话总线不可用（如无头环境），后台线程静默退出，不影响主程序。
 
-use crate::i18n::t;
 use crate::tformat;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
@@ -44,9 +43,10 @@ static MEM_PERCENT_X100: AtomicU32 = AtomicU32::new(0);
 
 /// 业务名（SNI well-known bus name 后缀）
 const SNI_ID: &str = "win10taskmon";
-/// 主窗口标题（用于点击托盘时定位并激活，与 App 窗口标题一致）
-fn main_window_title() -> &'static str {
-    t("任务管理器", "Task Manager")
+/// 主窗口标题（用于点击托盘时定位并激活，与 App 窗口标题一致；
+/// 超级用户模式含 [超级用户] 后缀，须与窗口标题同步）
+fn main_window_title() -> String {
+    crate::ui::window_title_text()
 }
 /// SNI 对象路径
 const SNI_PATH: &str = "/StatusNotifierItem";
@@ -399,19 +399,22 @@ fn current_props() -> Vec<(String, PropValue)> {
     vec![
         ("Category".into(), PropValue::Str("System".into())),
         ("Id".into(), PropValue::Str(SNI_ID.into())),
-        ("Title".into(), PropValue::Str(t("任务管理器", "Task Manager").into())),
+        // 实时 CPU / 内存写进 Title：UKUI 等只读 Title 的托盘宿主悬停时能显示负载。
+        ("Title".into(), PropValue::Str(title_text())),
         ("Status".into(), PropValue::Str("Active".into())),
         // 置空：强制宿主使用 IconPixmap 位图
         ("IconName".into(), PropValue::Str(String::new())),
         ("IconPixmap".into(), PropValue::IconPixmap(icons.clone())),
-        // 悬浮提示：显示实时 CPU / 内存占用
+        // ToolTip 文本字段留空：部分宿主（Plasma/AppIndicator）会同时显示
+        // Title 与 ToolTip 文本，若两者都带负载信息会导致悬停提示重复两遍。
+        // 只由 Title 承载动态文本，保证各宿主最多显示一次。
         (
             "ToolTip".into(),
             PropValue::ToolTip {
                 icon_name: String::new(),
                 icons: Vec::new(),
-                title: t("任务管理器", "Task Manager").into(),
-                description: tooltip_desc(),
+                title: String::new(),
+                description: String::new(),
             },
         ),
         // 供宿主在主题查不到图标时补充搜索路径（本项目图标为内嵌位图，无需目录）
@@ -421,11 +424,16 @@ fn current_props() -> Vec<(String, PropValue)> {
     ]
 }
 
-/// 悬浮提示文本：实时 CPU / 内存占用。
-fn tooltip_desc() -> String {
+/// 托盘悬浮文本（写入 Title）：对齐 Win10 任务管理器托盘口径 ——
+/// 不含软件名、CPU / 内存各占一行。
+/// UKUI 托盘只渲染 Title，因此负载信息必须放在 Title 而非 ToolTip。
+fn title_text() -> String {
     let cpu = cpu_percent();
     let mem = mem_percent();
-    tformat!("CPU {cpu:.0}%  内存 {mem:.0}%", "CPU {cpu:.0}%  Memory {mem:.0}%")
+    tformat!(
+        "CPU: {cpu:.0}%\n内存: {mem:.0}%",
+        "CPU: {cpu:.0}%\nMemory: {mem:.0}%"
+    )
 }
 
 /// 按属性名取当前值。
@@ -594,7 +602,7 @@ fn activate_main_window() {
             }
             String::from_utf8(prop.value).ok()
         })();
-        if title.as_deref() == Some(main_window_title()) {
+        if title.as_deref() == Some(main_window_title().as_str()) {
             let _ = conn.map_window(win);
             let _ = conn.configure_window(
                 win,
@@ -811,7 +819,8 @@ fn new_icon_signal(serial: &mut u32) -> Vec<u8> {
     sni_signal(serial, "NewIcon")
 }
 
-/// 构造 `NewToolTip` 信号：内存变化但 CPU 稳定时也需要刷新悬浮提示。
+/// 构造 `NewToolTip` 信号：内存变化但 CPU 稳定时也需要刷新悬浮文本（Title）。
+/// SNI 无 NewTitle 信号，宿主收到 NewToolTip 后会重新 GetAll/Get Title。
 fn new_tooltip_signal(serial: &mut u32) -> Vec<u8> {
     sni_signal(serial, "NewToolTip")
 }

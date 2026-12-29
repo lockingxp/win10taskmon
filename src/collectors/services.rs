@@ -3,7 +3,7 @@
 //! 口径与 Win10 服务页对齐：名称 / PID / 状态 / 描述；
 //! `systemctl list-units --type=service --all --no-legend` 一次取全，
 //! 运行中服务的 PID 用 `systemctl show -p MainPID` 批量补齐。
-//! 启停操作走 pkexec 提权（与主程序"以管理员身份运行"同款）。
+//! 启停操作走 pkexec 提权（与主程序"以超级用户身份运行"同款）。
 
 /// 单个服务行（Services 页列表）
 use crate::i18n::t;

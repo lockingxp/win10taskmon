@@ -8,11 +8,13 @@
 //!    呼出/关闭 clipboard_panel 进程（pidfile 判活）；
 //! 3. 粘回：面板点击条目后经 paste_cmd.json 通知本线程 → 读 blob →
 //!    set_selection_owner 接管 CLIPBOARD（应答 SelectionRequest 提供
-//!    原格式数据）→ xdotool 向焦点窗口发 Ctrl+V。
+//!    原格式数据）→ XTest 直连 libXtst 向焦点窗口注入 Ctrl+V。
+//!    （不依赖 xdotool，对标 Python 版 winv 的 x11.inject_ctrl_v）
 //!
 //! 不依赖 xclip（本机未安装），剪贴板协议全程 x11rb 实现。
 
 use super::{paste_cmd_path, ClipKind};
+use crate::clipboard::xtest::XTest;
 use crate::taskbar::runtime_dir;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -150,14 +152,44 @@ struct Capture {
     buf: Vec<u8>,
 }
 
-/// 粘回待办：接管所有权后等 250ms 再发 Ctrl+V（给所有权登记留时间）
-struct Paste {
-    data: Vec<u8>,
-    kind: ClipKind,
+/// 粘回触发计时：接管所有权后等 400ms 再注入 Ctrl+V。
+/// 延时用途：(1) 给所有权登记留时间 (2) 等待面板进程退出、
+/// 焦点回到目标窗口。注入完成后即清空，与 serving 的生命周期解耦。
+struct PasteTrigger {
     since: Instant,
 }
 
+/// 我们作为 CLIPBOARD owner 期间持续提供的粘回数据。
+///
+/// 关键：X11 的 SelectionRequest 是异步的 —— Ctrl+V 注入之后，目标窗口
+/// 才发 convert_selection / SelectionRequest 来取数据。因此数据必须保留到
+/// 收到 SelectionClear（别的客户端接管了 CLIPBOARD）为止，绝不能随注入一并
+/// 清除，否则 on_selection_request 拿到 None 直接返回、不发 SelectionNotify，
+/// 请求方会永久阻塞等待剪贴板传输（表现为"粘贴不上屏 + 应用假死"）。
+struct ServingPaste {
+    data: Vec<u8>,
+    kind: ClipKind,
+}
+
+/// 粘回所有权守护：某些环境（如微信 Qt 的 "Qt Selection Owner"、UKUI 剪贴板
+/// 管理器）会在我们 set_selection_owner 后立刻抢回 CLIPBOARD，抢走后往往应答
+/// 空数据，导致 Ctrl+V 粘不上屏。在粘回窗口期（1.5s）内被抢走时有限次夺回，
+/// 保证目标窗口发 SelectionRequest 时 owner 仍是我们；超出窗口期则视为用户
+/// 主动复制了别的内容，正常释放 serving。
+struct OwnershipGuard {
+    since: Instant,
+    reclaims: u8,
+}
+
+/// 粘回窗口期时长：覆盖 400ms 注入延时 + 目标窗口请求应答时间
+const OWNERSHIP_WINDOW_MS: u64 = 1500;
+/// 最多夺回次数，防止与其他剪贴板管理器陷入无限争夺循环
+const OWNERSHIP_MAX_RECLAIMS: u8 = 10;
+
 fn run() {
+    // XTest 注入器（直连 libXtst，不依赖 xdotool）
+    let xtest = XTest::new();
+
     let Ok((conn, screen_idx)) = x11rb::connect(None) else {
         // 无 X 环境（纯 Wayland 会话等）：静默退出，开关状态复位
         MONITOR_RUNNING.store(false, Ordering::SeqCst);
@@ -254,7 +286,9 @@ fn run() {
 
     let mut last_owner: u32 = x11rb::NONE;
     let mut capture: Option<Capture> = None;
-    let mut paste: Option<Paste> = None;
+    let mut paste_trigger: Option<PasteTrigger> = None;
+    let mut serving: Option<ServingPaste> = None;
+    let mut ownership: Option<OwnershipGuard> = None;
     let mut merge: Option<(u64, Instant)> = None;
     let mut content_round: u32 = 0;
     let mut round: u32 = OWNER_POLL_ROUNDS; // 首轮立即采当前剪贴板
@@ -297,6 +331,7 @@ fn run() {
                         on_selection_request(
                             &conn,
                             ev,
+                            a_clipboard,
                             a_targets,
                             a_utf8,
                             a_string,
@@ -304,13 +339,29 @@ fn run() {
                             a_png,
                             a_uri,
                             a_timestamp,
-                            &paste,
+                            &serving,
                         );
                     }
-                    // 新的复制发生 → 所有权交给别人（此后不会再有请求
-                    // 指向我们，服务数据保留不清理，避免与剪贴板管理器
-                    // 抢所有权时的应答竞态）
-                    Event::SelectionClear(_) => {}
+                    // 所有权被抢：粘回窗口期内（微信 Qt / UKUI 剪贴板管理器抢回）
+                    // 有限次夺回，保证 Ctrl+V 到达时 CLIPBOARD 仍由我们应答；
+                    // 超出窗口期说明用户复制了别的内容，正常释放 serving。
+                    Event::SelectionClear(_) => {
+                        let reclaim = ownership.as_ref().map(|g| {
+                            g.since.elapsed() < Duration::from_millis(OWNERSHIP_WINDOW_MS)
+                                && g.reclaims < OWNERSHIP_MAX_RECLAIMS
+                        }).unwrap_or(false);
+                        if reclaim {
+                            if let Some(g) = ownership.as_mut() {
+                                g.reclaims = g.reclaims.saturating_add(1);
+                            }
+                            let _ = conn.set_selection_owner(win, a_clipboard, x11rb::CURRENT_TIME);
+                            let _ = conn.flush();
+                        } else {
+                            serving = None;
+                            paste_trigger = None;
+                            ownership = None;
+                        }
+                    }
                     Event::PropertyNotify(ev) if ev.window == win => {
                         if let Some(cap) = capture.as_mut() {
                             if cap.incr
@@ -390,34 +441,38 @@ fn run() {
         }
 
         // ---- 粘回延时触发 ----
-        if let Some(p) = paste.as_ref() {
-            if p.since.elapsed() >= Duration::from_millis(250) {
-                // 原格式已接管所有权，向焦点窗口发 Ctrl+V
-                let ok = std::process::Command::new("xdotool")
-                    .args(["key", "--clearmodifiers", "ctrl+v"])
-                    .status()
-                    .map(|s| s.success())
-                    .unwrap_or(false);
-                if !ok {
-                    // 失败不打断：所有权保留，用户可手动 Ctrl+V
+        // 面板写完 paste_cmd.json 后立即退出，焦点回到目标窗口。
+        // 延时 400ms：(1) 给 selection owner 登记留时间
+        // (2) 等待面板进程退出 + X 服务器将焦点切回目标窗口。
+        // 然后用 XTest 直连 libXtst 注入 Ctrl+V（不依赖 xdotool）。
+        // 注意：这里只清 paste_trigger，serving 必须保留，以应答随后到达的
+        // SelectionRequest（详见 ServingPaste 说明）。
+        if let Some(p) = paste_trigger.as_ref() {
+            if p.since.elapsed() >= Duration::from_millis(400) {
+                if let Some(ref xt) = xtest {
+                    xt.inject_ctrl_v();
+                } else {
+                    // XTest 不可用，fallback xdotool
+                    let _ = std::process::Command::new("xdotool")
+                        .args(["key", "--clearmodifiers", "ctrl+v"])
+                        .status();
                 }
-                paste = None;
+                paste_trigger = None;
             }
         }
 
         // ---- 面板粘回命令文件 ----
-        if paste.is_none() {
+        if paste_trigger.is_none() {
             if let Some((id, kind)) = read_paste_cmd() {
                 if let Some(data) = super::read_blob(&id) {
-                    // 接管 CLIPBOARD 所有权，后续 SelectionRequest 由我们应答
+                    // 接管 CLIPBOARD 所有权，后续 SelectionRequest 由我们持续应答
                     let _ = conn.set_selection_owner(win, a_clipboard, x11rb::CURRENT_TIME);
                     if conn.flush().is_ok() {
                         last_owner = win;
-                        paste = Some(Paste {
-                            data,
-                            kind,
-                            since: Instant::now(),
-                        });
+                        serving = Some(ServingPaste { data, kind });
+                        let now = Instant::now();
+                        paste_trigger = Some(PasteTrigger { since: now });
+                        ownership = Some(OwnershipGuard { since: now, reclaims: 0 });
                     }
                 }
             }
@@ -648,11 +703,12 @@ fn query_wm_class(conn: &RustConnection, owner: u32, a_wm_class: u32) -> Option<
     parts.last().map(|s| (*s).to_string())
 }
 
-/// 应答 SelectionRequest（我们作为 selection owner 提供原格式数据）
+/// 应答 SelectionRequest（我们作为 selection owner 持续提供原格式数据）
 #[allow(clippy::too_many_arguments)]
 fn on_selection_request(
     conn: &RustConnection,
     ev: xproto::SelectionRequestEvent,
+    a_clipboard: u32,
     a_targets: u32,
     a_utf8: u32,
     a_string: u32,
@@ -660,9 +716,33 @@ fn on_selection_request(
     a_png: u32,
     a_uri: u32,
     a_timestamp: u32,
-    paste: &Option<Paste>,
+    serving: &Option<ServingPaste>,
 ) {
-    let Some(p) = paste else { return };
+    if ev.selection != a_clipboard {
+        return;
+    }
+    let Some(p) = serving else {
+        // 理论上不应发生：仍发 property=NONE 的 SelectionNotify，
+        // 绝不能静默丢弃请求（否则请求方永久阻塞、应用假死）
+        let reply = SelectionNotifyEvent {
+            response_type: SELECTION_NOTIFY_EVENT,
+            sequence: 0,
+            time: ev.time,
+            requestor: ev.requestor,
+            selection: ev.selection,
+            target: ev.target,
+            property: x11rb::NONE,
+        };
+        let _ = conn.send_event(false, ev.requestor, EventMask::NO_EVENT, reply);
+        let _ = conn.flush();
+        return;
+    };
+    // 旧版 ICCCM：property=NONE 时 requestor 使用 target 作为属性名
+    let prop = if ev.property == x11rb::NONE {
+        ev.target
+    } else {
+        ev.property
+    };
     // TARGETS/TIMESTAMP 以 32 位（ATOM/时间戳序列）应答，内容数据 8 位
     let (fmt, type_, data): (u8, u32, Vec<u8>) = if ev.target == a_targets {
         let targets: Vec<u32> = match p.kind {
@@ -707,7 +787,7 @@ fn on_selection_request(
     let _ = conn.change_property(
         PropMode::REPLACE,
         ev.requestor,
-        ev.property,
+        prop,
         type_,
         fmt,
         if fmt == 32 { (data.len() / 4) as u32 } else { data.len() as u32 },
@@ -720,7 +800,7 @@ fn on_selection_request(
         requestor: ev.requestor,
         selection: ev.selection,
         target: ev.target,
-        property: ev.property,
+        property: prop,
     };
     let _ = conn.send_event(false, ev.requestor, EventMask::NO_EVENT, reply);
     let _ = conn.flush();
@@ -738,10 +818,19 @@ fn read_paste_cmd() -> Option<(String, ClipKind)> {
         .split('"')
         .next()?
         .to_string();
-    let kind = if text.contains("\"Image\"") {
-        ClipKind::Image
-    } else {
-        ClipKind::Text
+    // 解析 kind：精确匹配 "Text"/"Image"/"File"/"Link"，避免
+    // 旧写法 contains("Image") 把 File/Link 误判为 Text 导致
+    // on_selection_request 发出错误的 TARGETS 列表
+    let kind_str = text
+        .split("\"kind\":\"")
+        .nth(1)?
+        .split('"')
+        .next()?;
+    let kind = match kind_str {
+        "Image" => ClipKind::Image,
+        "File" => ClipKind::File,
+        "Link" => ClipKind::Link,
+        _ => ClipKind::Text,
     };
     Some((id, kind))
 }

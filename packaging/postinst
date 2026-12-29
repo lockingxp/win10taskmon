@@ -1,9 +1,35 @@
 #!/bin/sh
-# 安装期以 root 导出 DMI 内存规格缓存，供运行时普通权限读取
-# （内存速度/插槽/外形规格来自 SMBIOS，普通权限无法直读）
+# 安装期以 root 完成两件事：
+# 1. 导出 DMI 内存规格缓存，供运行时普通权限读取
+#    （内存速度/插槽/外形规格来自 SMBIOS，普通权限无法直读）
+# 2. 安装 polkit 策略，使"以管理员身份运行"（pkexec）可用
+#    （无此策略时 pkexec 回退到裸 root 密码或直接拒绝）
 set -e
+
 mkdir -p /var/lib/win10taskmon
 if command -v dmidecode >/dev/null 2>&1; then
     dmidecode -t memory -q > /var/lib/win10taskmon/dmi_memory.txt 2>/dev/null || true
 fi
+
+# ---- polkit 策略：允许本地用户通过 pkexec 提权重启 win10taskmon ----
+if command -v pkexec >/dev/null 2>&1; then
+    mkdir -p /etc/polkit-1/localauthority
+    # 包内策略文件路径（dpkg -L 安装时位于 /usr/share/polkit-1/localauthority/）
+    # 或直接由包管理器安装到标准位置；这里同时兼容两种部署方式
+    for src in \
+        /usr/share/polkit-1/localauthority/50-win10taskmon.policy \
+        /etc/polkit-1/localauthority/50-win10taskmon.policy \
+        /usr/lib/polkit-1/localauthority/50-win10taskmon.policy \
+    do
+        if [ -f "$src" ]; then
+            cp "$src" /etc/polkit-1/localauthority/50-win10taskmon.policy 2>/dev/null || true
+            break
+        fi
+    done
+    # 让 polkit 重载策略（不同发行版 polkitctl 命令不同）
+    if command -v polkitctl >/dev/null 2>&1; then
+        polkitctl reload 2>/dev/null || true
+    fi
+fi
+
 exit 0

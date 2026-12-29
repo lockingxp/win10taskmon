@@ -104,7 +104,7 @@ struct ProcBaseline {
 
 /// 解析 /proc/<pid>/stat：comm 可能含空格/括号，须以最后一个 ')' 切分。
 /// 返回 (comm, ppid, utime, stime, starttime, rss_pages)
-fn parse_proc_stat(text: &str) -> Option<(String, u32, u64, u64, u64, u64)> {
+pub(crate) fn parse_proc_stat(text: &str) -> Option<(String, u32, u64, u64, u64, u64)> {
     let rparen = text.rfind(')')?;
     let lparen = text.find('(')?;
     let comm = text[lparen + 1..rparen].to_string();
@@ -383,6 +383,41 @@ pub struct DmiMemInfo {
     pub installed_bytes: u64,
 }
 
+/// 以 root 身份启动时（如文件菜单「以超级用户身份运行」拉起的提权实例），
+/// 自动把 `dmidecode -t memory -q` 结果缓存到 /var/lib/win10taskmon/dmi_memory.txt，
+/// 供后续普通权限实例读取（内存页的速度 / 已使用插槽 / 外形规格）。
+/// 非 root、缓存已有效或 dmidecode 不可用时静默跳过，不影响 GUI 启动。
+pub fn ensure_dmi_cache_if_root() {
+    if unsafe { libc::geteuid() } != 0 {
+        return;
+    }
+    let cache = std::path::Path::new("/var/lib/win10taskmon/dmi_memory.txt");
+    if let Ok(text) = std::fs::read_to_string(cache) {
+        if parse_dmidecode_memory(&text).slots_total > 0 {
+            return;
+        }
+    }
+    let Ok(out) = std::process::Command::new("dmidecode")
+        .args(["-t", "memory", "-q"])
+        .output()
+    else {
+        return;
+    };
+    if !out.status.success() {
+        return;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    if parse_dmidecode_memory(&text).slots_total == 0 {
+        return;
+    }
+    if let Some(dir) = cache.parent() {
+        if std::fs::create_dir_all(dir).is_err() {
+            return;
+        }
+    }
+    let _ = std::fs::write(cache, text.as_bytes());
+}
+
 /// 设备名 → 基础盘名（nvme0n1p3 → nvme0n1，sda1 → sda）
 fn base_disk_name(dev: &str) -> String {
     let name = dev.rsplit('/').next().unwrap_or(dev);
@@ -412,8 +447,8 @@ fn read_dmi_memory() -> DmiMemInfo {
             }
         }
     }
-    // deb 安装期（postinst，root 权限）导出的 dmidecode 文本缓存：
-    // 运行时普通权限即可读取，无需打扰用户授权
+    // root 权限导出的 dmidecode 文本缓存（deb postinst 或「以超级用户身份运行」
+    // 的提权实例自动创建）：运行时普通权限即可读取，无需打扰用户授权
     if let Ok(text) = std::fs::read_to_string("/var/lib/win10taskmon/dmi_memory.txt") {
         let info = parse_dmidecode_memory(&text);
         if info.slots_total > 0 {
@@ -694,9 +729,6 @@ impl ProcStatCollector {
         }
 
         let root_disk = Self::read_root_disk_name();
-        let fs = Self::read_root_filesystem();
-        let (used, free) = Self::read_root_usage();
-        let page_file = Self::read_page_file();
 
         let mut out = Vec::new();
         for (name, t) in &ticks {
@@ -714,6 +746,9 @@ impl ProcStatCollector {
                 _ => (0.0, 0.0, 0.0),
             };
             let is_system = !root_disk.is_empty() && root_disk == *name;
+            // 每个物理盘各自聚合其已挂载分区的文件系统/用量，页面文件按所属盘匹配
+            let (filesystem, used, free) = Self::read_disk_usage(name);
+            let page_file = Self::read_disk_page_file(name);
             out.push(crate::core::metric::DiskSnapshot {
                 name: name.clone(),
                 label: meta.label.clone(),
@@ -726,10 +761,10 @@ impl ProcStatCollector {
                 write_bps,
                 activity_pct: act,
                 is_system,
-                filesystem: if is_system { fs.clone() } else { String::new() },
-                used_bytes: if is_system { used } else { 0 },
-                free_bytes: if is_system { free } else { 0 },
-                page_file: if is_system { page_file.clone() } else { String::new() },
+                filesystem,
+                used_bytes: used,
+                free_bytes: free,
+                page_file,
                 temp_c: Self::read_disk_temp(name),
             });
         }
@@ -836,18 +871,6 @@ impl ProcStatCollector {
             .unwrap_or(0.0)
     }
 
-    /// 根分区文件系统类型（/proc/self/mounts 中挂载点为 / 的第三列）
-    fn read_root_filesystem() -> String {
-        std::fs::read_to_string("/proc/self/mounts")
-            .ok()
-            .and_then(|text| {
-                text.lines()
-                    .find(|l| l.split_whitespace().nth(1) == Some("/"))
-                    .and_then(|l| l.split_whitespace().nth(2).map(String::from))
-            })
-            .unwrap_or_default()
-    }
-
     /// 根分区承载的物理盘设备名（/dev/nvme0n1p3 → nvme0n1）；UUID 挂载返回空
     fn read_root_disk_name() -> String {
         let src = std::fs::read_to_string("/proc/self/mounts")
@@ -864,32 +887,61 @@ impl ProcStatCollector {
         base_disk_name(src.trim_start_matches("/dev/"))
     }
 
-    /// 根分区用量（statvfs）：返回（已用, 可用）字节
-    fn read_root_usage() -> (u64, u64) {
-        unsafe {
-            let mut st: libc::statvfs = std::mem::zeroed();
-            if libc::statvfs(c"/".as_ptr(), &mut st) == 0 {
-                let fr = st.f_frsize as u64;
-                let total = st.f_blocks as u64 * fr;
-                let free = st.f_bavail as u64 * fr;
-                let used = total.saturating_sub(st.f_bfree as u64 * fr);
-                return (used, free);
+    /// 按物理盘名聚合其所有已挂载分区的文件系统类型与用量（statvfs）。
+    /// 同一分区被 bind/多挂载点重复引用时按 source 去重，避免重复累加。
+    /// 返回（文件系统, 已用字节, 可用字节）；无挂载分区时返回空。
+    fn read_disk_usage(disk: &str) -> (String, u64, u64) {
+        let mut seen_dev = std::collections::HashSet::new();
+        let mut fs = String::new();
+        let mut used_total = 0u64;
+        let mut free_total = 0u64;
+        if let Ok(text) = std::fs::read_to_string("/proc/self/mounts") {
+            for line in text.lines() {
+                let mut it = line.split_whitespace();
+                let (Some(src), Some(mp), Some(fstype)) = (it.next(), it.next(), it.next()) else {
+                    continue;
+                };
+                if !src.starts_with("/dev/") || base_disk_name(src) != disk {
+                    continue;
+                }
+                if !seen_dev.insert(src.to_string()) {
+                    continue;
+                }
+                if fs.is_empty() {
+                    fs = fstype.to_string();
+                }
+                unsafe {
+                    let mut st: libc::statvfs = std::mem::zeroed();
+                    if let Ok(c_mp) = std::ffi::CString::new(mp) {
+                        if libc::statvfs(c_mp.as_ptr(), &mut st) == 0 {
+                            let fr = st.f_frsize as u64;
+                            let total = st.f_blocks as u64 * fr;
+                            let free = st.f_bavail as u64 * fr;
+                            let used = total.saturating_sub(st.f_bfree as u64 * fr);
+                            used_total = used_total.saturating_add(used);
+                            free_total = free_total.saturating_add(free);
+                        }
+                    }
+                }
             }
         }
-        (0, 0)
+        (fs, used_total, free_total)
     }
 
-    /// 页面文件（交换分区设备，/proc/swaps 首个分区项）
-    fn read_page_file() -> String {
-        std::fs::read_to_string("/proc/swaps")
-            .ok()
-            .and_then(|text| {
-                text.lines()
-                    .skip(1)
-                    .find(|l| l.split_whitespace().nth(1) == Some("partition"))
-                    .and_then(|l| l.split_whitespace().next().map(String::from))
-            })
-            .unwrap_or_default()
+    /// 属于指定物理盘的交换分区设备（/proc/swaps 中 type=partition 的项）
+    fn read_disk_page_file(disk: &str) -> String {
+        let Ok(text) = std::fs::read_to_string("/proc/swaps") else {
+            return String::new();
+        };
+        for line in text.lines().skip(1) {
+            let mut it = line.split_whitespace();
+            if let (Some(dev), Some(typ)) = (it.next(), it.next()) {
+                if typ == "partition" && base_disk_name(dev) == disk {
+                    return dev.to_string();
+                }
+            }
+        }
+        String::new()
     }
 
     /// 接口 IP 地址（getifaddrs）：返回（IPv4, IPv6）

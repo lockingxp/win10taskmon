@@ -116,7 +116,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
         super::process::win_button(t("结束任务", "End task"), false, Message::MenuClosed)
     };
     let footer = text(tformat!(
-        "服务 {} · 正在运行 {} · 操作需管理员授权（pkexec）", "Services {} · Running {} · Actions require administrator authorization (pkexec)",
+        "服务 {} · 正在运行 {} · 操作需超级用户授权（pkexec）", "Services {} · Running {} · Actions require superuser authorization (pkexec)",
         app.services.len(),
         running
     ))

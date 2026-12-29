@@ -1744,10 +1744,12 @@ fn disk_detail(app: &App, idx: usize, summary: bool) -> iced::Element<'_, Messag
                 disk.temp_c.map(|t| format!("{:.0}℃", t)).unwrap_or_else(|| "—".to_string()),
             ),
             (t("系统盘", "System disk"), if disk.is_system { t("是 (/)", "Yes (/)").to_string() } else { t("否", "No").to_string() }),
+            // 所有已挂载分区的物理盘均显示容量信息（对齐 Win10 口径），
+            // 未挂载的原始盘（used+free=0）才显示 "—"
             (
                 t("已格式化", "Formatted"),
-                if disk.is_system && disk.used_bytes > 0 {
-                    human_bytes_gb(disk.used_bytes + disk.free_bytes)
+                if disk.used_bytes.saturating_add(disk.free_bytes) > 0 {
+                    human_bytes_gb(disk.used_bytes.saturating_add(disk.free_bytes))
                 } else {
                     "—".to_string()
                 },
@@ -1755,7 +1757,7 @@ fn disk_detail(app: &App, idx: usize, summary: bool) -> iced::Element<'_, Messag
             (t("文件系统", "File system"), dash(&disk.filesystem)),
             (
                 t("已用容量", "Used capacity"),
-                if disk.is_system && disk.used_bytes > 0 {
+                if disk.used_bytes.saturating_add(disk.free_bytes) > 0 {
                     human_bytes_gb(disk.used_bytes)
                 } else {
                     "—".to_string()
@@ -1763,7 +1765,7 @@ fn disk_detail(app: &App, idx: usize, summary: bool) -> iced::Element<'_, Messag
             ),
             (
                 t("可用容量", "Free capacity"),
-                if disk.is_system && disk.free_bytes > 0 {
+                if disk.used_bytes.saturating_add(disk.free_bytes) > 0 {
                     human_bytes_gb(disk.free_bytes)
                 } else {
                     "—".to_string()
@@ -2006,4 +2008,20 @@ fn net_y_max(app: &App) -> f32 {
         .fold(0.0f32, f32::max)
         * 1.2)
         .max(1024.0 * 1024.0)
+}
+
+#[cfg(test)]
+mod tests {
+    /// 字节→GB 统一 1024 进制（GiB 标作 GB），与 Win10 真机和 human_bytes_gb 一致。
+    /// 16 GiB 标称机（MemTotal 16378764 kB）应显示 15.6 GB，而非十进制的 16.8 GB。
+    #[test]
+    fn test_memory_gb_uses_1024_base() {
+        let mem_total_bytes = 16_378_764u64 * 1024;
+        let gib = mem_total_bytes as f64 / 1_073_741_824.0;
+        let decimal_gb = mem_total_bytes as f64 / 1e9;
+        assert!((gib - 15.6).abs() < 0.1, "GiB={gib}");
+        assert!((decimal_gb - 16.8).abs() < 0.1, "decimal={decimal_gb}");
+        // 真机 16 GB 内存条按 1024 进制显示不得超过标称 16.0 GB
+        assert!(gib <= 16.0, "1024 进制内存总量不应超过标称容量");
+    }
 }

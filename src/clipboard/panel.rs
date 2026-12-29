@@ -299,7 +299,7 @@ impl ClipPanel {
             settings: false,
             hovered: None,
             cfg: crate::config::Config::load(),
-        }
+                    }
     }
 
     fn filtered(&self) -> Vec<&ClipEntry> {
@@ -335,7 +335,9 @@ impl ClipPanel {
             }
             Message::PinFilterToggled => self.pin_only = !self.pin_only,
             Message::Paste(id, kind) => {
-                // 通知 monitor 接管 CLIPBOARD → Ctrl+V；面板退出让出焦点
+                // 写 paste_cmd.json 后立即退出。
+                // monitor 接管 CLIPBOARD 所有权 → 等待面板退出 + 焦点回到
+                // 目标窗口 → XTest 直连注入 Ctrl+V（不依赖 xdotool）。
                 let cmd = format!("{{\"id\":\"{}\",\"kind\":\"{}\"}}", id, kind.as_str());
                 if let Some(dir) = super::paste_cmd_path().parent() {
                     let _ = std::fs::create_dir_all(dir);
@@ -1289,13 +1291,13 @@ pub fn run() -> iced::Result {
     set_panel_rect(x, y, w, h);
 
     let mut app = iced::application(panel_new, ClipPanel::update, ClipPanel::view)
-        .subscription(|p: &ClipPanel| {
-            Subscription::batch([
-                p.subscription(),
-                esc_subscription(),
-                Subscription::run(outside_click_stream),
-            ])
-        })
+.subscription(|p: &ClipPanel| {
+                Subscription::batch([
+                    p.subscription(),
+                    esc_subscription(),
+                    Subscription::run(outside_click_stream),
+                ])
+            })
         .theme(|_: &ClipPanel| Theme::Light)
         .title(t("剪贴板", "Clipboard"))
         .window(window::Settings {

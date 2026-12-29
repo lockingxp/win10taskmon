@@ -10,7 +10,7 @@
 
 use crate::i18n::t;
 use iced::widget::canvas::{self, Cache, Geometry, LineDash, Path, Stroke, Text as CanvasText};
-use iced::{mouse, Color, Font, Point, Rectangle, Renderer, Size, Theme};
+use iced::{font, mouse, Color, Font, Point, Rectangle, Renderer, Size, Theme};
 
 use super::theme;
 use crate::core::ring::RingBuffer;
@@ -18,10 +18,23 @@ use crate::core::ring::RingBuffer;
 /// 应用统一字体：Linux 用 CESI 黑体（覆盖简体中文；体积 2.8MB，远小于
 /// Noto CJK 的 19MB）；Windows 外观预览直接用系统自带的微软雅黑 UI，
 /// 与原生任务管理器同字体，便于逐像素对照。
+///
+/// UI_FONT_BOLD 为同字体的粗体变体（标题/关于面板用），与 UI_FONT
+/// 共用同一 face，保证 CJK 粗体渲染一致。
 #[cfg(not(windows))]
 pub const UI_FONT: Font = Font::with_name("CESI_HT_GB2312");
+#[cfg(not(windows))]
+pub const UI_FONT_BOLD: Font = Font {
+    weight: font::Weight::Bold,
+    ..Font::with_name("CESI_HT_GB2312")
+};
 #[cfg(windows)]
 pub const UI_FONT: Font = Font::with_name("Microsoft YaHei UI");
+#[cfg(windows)]
+pub const UI_FONT_BOLD: Font = Font {
+    weight: font::Weight::Bold,
+    ..Font::with_name("Microsoft YaHei UI")
+};
 
 /// 采样值类型抽象（f32/f64 通用）
 pub trait Sample: Copy {

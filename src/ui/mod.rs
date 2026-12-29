@@ -55,7 +55,7 @@ pub const PROC_SUMMARY_WINDOW: iced::Size = iced::Size::new(365.0, 365.0);
 use iced::futures::SinkExt;
 use iced::widget::{button, column, container, mouse_area, row, stack, text, Space};
 use iced::{stream, window, Element, Fill, Subscription, Task, Theme};
-use graph::UI_FONT;
+use graph::{UI_FONT, UI_FONT_BOLD};
 
 /// 页签（Win10 顺序：进程 | 性能）。本机传感器仅 CPU 温度，已并入
 /// CPU 页叠加曲线（右键"温度"开关），不再单设页签
@@ -126,7 +126,7 @@ pub enum ProcSortKey {
 /// 当前打开的下拉菜单（同一时刻只开一个）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuKind {
-    /// 文件菜单（以管理员身份运行 / 退出）
+    /// 文件菜单（以超级用户身份运行 / 退出）
     File,
     /// 查看菜单（立即刷新 / 更新速度 ▸）
     Refresh,
@@ -136,6 +136,8 @@ pub enum MenuKind {
     Options,
     /// 选项 → 设置默认选项卡子菜单
     StartupPage,
+    /// 关于菜单（软件名 / 版本 / GitHub / 版权）
+    About,
     /// CPU 页绘图区右键菜单（整体利用率 / 逻辑处理器 / 内核时间）
     CpuCtx,
     /// 性能页侧栏右键菜单（摘要视图）
@@ -144,6 +146,8 @@ pub enum MenuKind {
     DetailCtx,
     /// 摘要视图内右键菜单（摘要视图勾选）
     SummaryCtx,
+    /// 进程行右键菜单（结束进程 / 结束进程树）
+    ProcessCtx,
 }
 
 /// 摘要视图行点击目标（真机：点行恢复完整模式并选中该资源）
@@ -171,6 +175,14 @@ pub enum Message {
     KillSelected,
     /// 结束进程的 1.5s 后续检查（仍存活则 SIGKILL）
     KillFollowup(u32),
+    /// 进程行右键：选中该行并打开进程右键菜单（跟随光标记录位置）
+    ProcessCtxOpened(u32),
+    /// 右键菜单 → 结束进程树（SIGTERM 整棵子树，1.5s 后 SIGKILL 残留）
+    KillProcessTree,
+    /// 结束进程树的 1.5s 后续检查（携带 (pid, starttime) 防 PID 复用，仍存活则 SIGKILL）
+    KillTreeFollowup(Vec<(u32, u64)>),
+    /// 性能页底部 → 打开系统监视器（麒麟 V10 的 ukui-system-monitor）
+    OpenSystemMonitor,
     SortSelected(ProcSortKey),
     /// 进程分组折叠切换（应用/后台/系统）
     GroupToggled(usize),
@@ -185,8 +197,12 @@ pub enum Message {
     RefreshRateSelected(Option<u64>),
     /// 文件 → 退出
     ExitRequested,
-    /// 文件 → 以管理员身份运行（pkexec 提权重启，解锁 DMI 硬件信息）
+    /// 文件 → 以超级用户身份运行（pkexec 提权重启，解锁 DMI 硬件信息）
     RunAsAdmin,
+    /// 以超级用户身份运行的结果：Ok(()) = 已拉起提权实例，Err(msg) = 失败原因
+    RunAsAdminResult(Result<(), String>),
+    /// 清除顶部 toast 提示（3s 后自动触发）
+    ClearToast,
     /// 选择某块磁盘的详情页（多盘侧栏）
     PerfDiskSelected(usize),
     /// 切换精简模式视图（Win10 选项 → 精简模式视图）
@@ -407,6 +423,8 @@ pub struct App {
     pub graph_summary: bool,
     /// 进程页简略信息折叠视图（只显示应用分组）
     pub proc_summary: bool,
+    /// 顶部 toast 提示（用于"以超级用户身份运行"等操作反馈），(内容, 是否错误)
+    pub toast: Option<(String, bool)>,
 }
 
 impl App {
@@ -455,6 +473,7 @@ impl App {
             sessions: Vec::new(),
             history_days: 1,
             history_points: Vec::new(),
+            toast: None,
             graph_summary: false,
             proc_summary: false,
         };
@@ -713,15 +732,19 @@ impl App {
                 Task::none()
             }
             Message::RunAsAdmin => {
-                // pkexec 提权重启（麒麟/主流发行版的“以管理员身份运行”）
+                self.menu_open = None;
                 #[cfg(unix)]
                 {
-                    let _ = std::process::Command::new("pkexec")
-                        .arg("/proc/self/exe")
-                        .spawn();
+                    run_as_admin_impl(self)
                 }
-                self.menu_open = None;
-                Task::none()
+                #[cfg(windows)]
+                {
+                    self.toast = Some(("Windows 预览版暂不支持提权重启".to_string(), true));
+                    iced::Task::perform(
+                        futures_timer::Delay::new(std::time::Duration::from_millis(3000)),
+                        |_| Message::ClearToast,
+                    )
+                }
             }
             Message::PerfDiskSelected(idx) => {
                 self.perf_disk = idx;
@@ -864,24 +887,86 @@ impl App {
             }
 
             Message::ExitRequested => iced::exit(),
+            Message::ClearToast => {
+                self.toast = None;
+                Task::none()
+            }
+            Message::RunAsAdminResult(Ok(())) => {
+                // 提权实例已启动，当前实例应已退出；此分支仅作防御
+                Task::none()
+            }
+            Message::RunAsAdminResult(Err(msg)) => {
+                self.toast = Some((msg, true));
+                iced::Task::perform(
+                    futures_timer::Delay::new(std::time::Duration::from_millis(3000)),
+                    |_| Message::ClearToast,
+                )
+            }
             Message::ProcessSelected(pid) => {
                 self.selected_process = pid;
                 Task::none()
             }
-            Message::KillSelected => self.kill_selected(),
+            Message::KillSelected => {
+                self.menu_open = None;
+                self.kill_selected()
+            }
             Message::KillFollowup(pid) => {
                 let alive = self.snap.processes.iter().any(|p| p.pid == pid);
                 if alive {
-                    // 1.5s 后仍存活 → 强制结束
+                    // 1.5s 后仍存活 → 强制结束；同样核对护栏，防 PID 复用误杀
                     #[cfg(unix)]
-                    unsafe {
-                        libc::kill(pid as i32, libc::SIGKILL)
-                    };
+                    {
+                        let ancestors = self_ancestors();
+                        if is_safe_pid(pid) && !ancestors.contains(&pid) {
+                            unsafe {
+                                libc::kill(pid as i32, libc::SIGKILL)
+                            };
+                        }
+                    }
                     #[cfg(not(unix))]
                     let _ = (alive, pid);
                 }
                 Task::none()
             }
+            Message::ProcessCtxOpened(pid) => {
+                // 右键行时选中该进程；菜单打开后位置固定，不再跟随光标跳动
+                self.selected_process = Some(pid);
+                if self.menu_open != Some(MenuKind::ProcessCtx) {
+                    let cx =
+                        f32::from_bits(CURSOR_X_BITS.load(std::sync::atomic::Ordering::Relaxed));
+                    let cy =
+                        f32::from_bits(CURSOR_Y_BITS.load(std::sync::atomic::Ordering::Relaxed));
+                    self.ctx_pos = iced::Point::new(cx, cy);
+                    self.menu_open = Some(MenuKind::ProcessCtx);
+                }
+                Task::none()
+            }
+            Message::KillProcessTree => {
+                self.menu_open = None;
+                self.kill_process_tree()
+            }
+            Message::KillTreeFollowup(targets) => {
+                #[cfg(unix)]
+                {
+                    let ancestors = self_ancestors();
+                    let proc_root = std::path::Path::new("/proc");
+                    unsafe {
+                        for (pid, starttime) in targets {
+                            // 三重复核：安全护栏 + starttime 未变（排除 PID 复用）+ 进程仍在
+                            if is_safe_pid(pid)
+                                && !ancestors.contains(&pid)
+                                && proc_starttime(pid, proc_root) == Some(starttime)
+                            {
+                                libc::kill(pid as i32, libc::SIGKILL);
+                            }
+                        }
+                    }
+                }
+                #[cfg(not(unix))]
+                let _ = targets;
+                Task::none()
+            }
+            Message::OpenSystemMonitor => self.open_system_monitor(),
             Message::SortSelected(key) => {
                 if self.sort_key == key {
                     self.sort_asc = !self.sort_asc;
@@ -939,6 +1024,7 @@ impl App {
                 .unwrap_or(prev);
             buf.push(t);
         }
+        // 与内存/Swap 标题、侧栏统一 1024 进制（1 GB = 1024³ 字节）
         self.hist
             .mem_used
             .push(snap.memory.used_bytes() as f32 / BYTES_PER_GB as f32);
@@ -947,6 +1033,7 @@ impl App {
             (snap.memory.swap_total_bytes.saturating_sub(snap.memory.swap_free_bytes))
                 as f32
                 / BYTES_PER_GB as f32,
+
         );
         // GPU 0 多图指标（无 GPU/读不到时平线 0）
         let gpu = snap.gpus.first();
@@ -1176,15 +1263,50 @@ impl App {
         }
     }
 
+    /// 弹出一条 3 秒自动消失的提示条
+    fn toast_msg(&mut self, msg: String, is_err: bool) -> Task<Message> {
+        self.toast = Some((msg, is_err));
+        Task::perform(
+            futures_timer::Delay::new(Duration::from_millis(3000)),
+            |_| Message::ClearToast,
+        )
+    }
+
     fn kill_selected(&mut self) -> Task<Message> {
         let Some(pid) = self.selected_process else {
             return Task::none();
         };
-        // 先 SIGTERM（Windows 预览构建无进程信号，仅保留交互演示）
         #[cfg(unix)]
-        unsafe {
-            libc::kill(pid as i32, libc::SIGTERM)
-        };
+        {
+            let ancestors = self_ancestors();
+            if pid <= 2 || !is_safe_pid(pid) || ancestors.contains(&pid) {
+                return self.toast_msg(
+                    t(
+                        "不能结束系统关键进程或当前程序的父进程",
+                        "Cannot end a critical system process or an ancestor of this program",
+                    )
+                    .to_string(),
+                    true,
+                );
+            }
+            let ret = unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+            if ret != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EPERM) {
+                    return self.toast_msg(
+                        t(
+                            "权限不足：需以超级用户运行才能结束该进程",
+                            "Permission denied: run as superuser to end this process",
+                        )
+                        .to_string(),
+                        true,
+                    );
+                }
+                if err.raw_os_error() != Some(libc::ESRCH) {
+                    return self.toast_msg(format!("结束进程失败：{err}"), true);
+                }
+            }
+        }
         Task::perform(
             async move {
                 futures_timer::Delay::new(Duration::from_millis(1500)).await;
@@ -1194,7 +1316,206 @@ impl App {
         )
     }
 
+    /// 结束进程树（右键菜单）：自底向上 SIGTERM，1.5s 后对仍存活者（含期间新
+    /// 派生的子进程）SIGKILL。
+    ///
+    /// 逻辑 / 技术 / 权限三重护栏：
+    /// 1. **防自杀与防误杀会话**：拒绝 pid ≤ 2（swapper/kthreadd），并计算当前
+    ///    进程自身的完整祖先链；若目标树包含自身或任一祖先，整体拒绝执行；
+    /// 2. **精确拓扑与竞态**：复用 `parse_proc_stat` 以最后一个 ')' 切分 comm
+    ///    （兼容含空格/括号的进程名），BFS 收集整棵子树并按深度降序（先子后父）
+    ///    发信号；SIGKILL 阶段按 root 二次补扫 `/proc`，覆盖新派生子进程；
+    /// 3. **权限反馈**：逐个检查 `kill(2)` 返回值，忽略 ESRCH（已退出），对
+    ///    EPERM（普通用户无权结束他人/root 进程）明确提示需以超级用户运行，
+    ///    绝不静默失败或谎报成功。
+    fn kill_process_tree(&mut self) -> Task<Message> {
+        #[cfg(not(unix))]
+        {
+            return self.toast_msg(
+                t(
+                    "Windows 预览版暂不支持结束进程树",
+                    "End process tree is unavailable in Windows preview",
+                )
+                .to_string(),
+                true,
+            );
+        }
+        #[cfg(unix)]
+        {
+            let Some(root) = self.selected_process else {
+                return Task::none();
+            };
+            let ancestors = self_ancestors();
+            let proc_root = std::path::Path::new("/proc");
+            let tree = collect_tree_with_depth(root, proc_root);
+            // 拒绝系统关键进程，以及树中混入自身/任一祖先的拓扑（含 PID 复用防护）
+            if root <= 2
+                || tree.iter().any(|&(p, _)| p <= 2 || !is_safe_pid(p) || ancestors.contains(&p))
+            {
+                return self.toast_msg(
+                    t(
+                        "不能结束系统关键进程或当前程序的父进程",
+                        "Cannot end a critical system process or an ancestor of this program",
+                    )
+                    .to_string(),
+                    true,
+                );
+            }
+            // 按深度降序（先 deepest 子进程，再父进程），防止父进程临终前再派生子进程。
+            // 同时记录每个 pid 的 starttime，供 1.5s 后核对身份、排除 PID 复用误杀。
+            let mut ordered = tree;
+            ordered.sort_by_key(|&(_, depth)| std::cmp::Reverse(depth));
+            let targets: Vec<(u32, u64)> = ordered
+                .into_iter()
+                .filter_map(|(p, _)| proc_starttime(p, proc_root).map(|st| (p, st)))
+                .collect();
+            let root_starttime = proc_starttime(root, proc_root);
+
+            let mut sent = 0usize;
+            let mut eperm = 0usize;
+            let mut other_err = 0usize;
+            unsafe {
+                for &(pid, _) in &targets {
+                    let ret = libc::kill(pid as i32, libc::SIGTERM);
+                    if ret == 0 {
+                        sent += 1;
+                    } else {
+                        match std::io::Error::last_os_error().raw_os_error() {
+                            Some(libc::EPERM) => eperm += 1,
+                            Some(libc::ESRCH) => {}
+                            _ => other_err += 1,
+                        }
+                    }
+                }
+            }
+            let msg = if eperm > 0 {
+                format!(
+                    "{}{}：已向 {sent} 个进程发出结束信号，{eperm} 个权限不足（需以超级用户运行）",
+                    t("结束进程树", "End process tree"),
+                    if other_err > 0 { format!("，{other_err} 个失败") } else { String::new() }
+                )
+            } else {
+                format!(
+                    "{}：已向 {sent} 个进程发出结束信号{}",
+                    t("结束进程树", "End process tree"),
+                    if other_err > 0 { format!("，{other_err} 个失败") } else { String::new() }
+                )
+            };
+            let toast_task = self.toast_msg(msg, eperm > 0 || other_err > 0);
+            // 1.5s 后二次补扫（覆盖期间新派生子进程）；仅当 root 身份未变时才补扫，避免 PID 复用误杀
+            let followup = Task::perform(
+                async move {
+                    futures_timer::Delay::new(Duration::from_millis(1500)).await;
+                    let proc_root = std::path::Path::new("/proc");
+                    let mut all = targets;
+                    if root_starttime.is_some()
+                        && proc_starttime(root, proc_root) == root_starttime
+                    {
+                        for (p, _) in collect_tree_with_depth(root, proc_root) {
+                            if !all.iter().any(|&(pid, _)| pid == p) {
+                                if let Some(st) = proc_starttime(p, proc_root) {
+                                    all.push((p, st));
+                                }
+                            }
+                        }
+                    }
+                    all
+                },
+                Message::KillTreeFollowup,
+            );
+            Task::batch([toast_task, followup])
+        }
+    }
+
     // ---------------- 视图 ----------------
+
+    /// 打开麒麟 V10 自带的「系统监视器」（对应 Win10 性能页「打开资源监视器」）
+    fn open_system_monitor(&mut self) -> Task<Message> {
+        for name in [
+            "ukui-system-monitor",
+            "gnome-system-monitor",
+            "ksysguard",
+            "xfce4-taskmanager",
+            "mate-system-monitor",
+        ] {
+            match std::process::Command::new(name).spawn() {
+                Ok(_) => {
+                    return self.toast_msg(format!("{}：{name}", t("已打开", "Opened")), false);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return self.toast_msg(
+                        format!("{}：{e}", t("打开系统监视器失败", "Failed to open System Monitor")),
+                        true,
+                    );
+                }
+            }
+        }
+        self.toast_msg(
+            t(
+                "未找到系统自带的系统监视器",
+                "No built-in System Monitor found",
+            )
+            .to_string(),
+            true,
+        )
+    }
+
+    /// 全局底部栏（Win10 原版所有页签左下角常驻「^ 简略信息」）：
+    /// 性能页额外显示蓝色「打开系统监视器」链接（对应 Win10「打开资源监视器」）。
+    fn bottom_bar(&self) -> iced::Element<'_, Message> {
+        let mut left: Vec<iced::Element<'_, Message>> = vec![process::win_button(
+            t("^ 简略信息", "^ Fewer details"),
+            true,
+            Message::ProcSummaryToggled(true),
+        )];
+        if self.page == Page::Performance {
+            left.push(Space::new().width(8).into());
+            left.push(
+                iced::widget::button(
+                    row![
+                        text("ⓘ ".to_string())
+                            .size(12)
+                            .font(UI_FONT)
+                            .color(theme::ACCENT),
+                        text(t("打开系统监视器", "Open System Monitor").to_string())
+                            .size(12)
+                            .font(UI_FONT)
+                            .color(theme::ACCENT),
+                    ],
+                )
+                .on_press(Message::OpenSystemMonitor)
+                .padding([2, 4])
+                .style(|_, status| iced::widget::button::Style {
+                    background: match status {
+                        iced::widget::button::Status::Hovered => {
+                            Some(iced::Background::Color(theme::ROW_HOVER))
+                        }
+                        _ => None,
+                    },
+                    ..Default::default()
+                })
+                .into(),
+            );
+        }
+        left.push(Space::new().width(Fill).into());
+        let content = left
+            .into_iter()
+            .fold(row![].align_y(iced::alignment::Vertical::Center), |r, e| r.push(e));
+        container(content)
+            .padding([5, 10])
+            .width(Fill)
+            .style(|_| container::Style {
+                background: Some(iced::Background::Color(theme::WINDOW_BG)),
+                border: iced::Border {
+                    color: theme::BORDER,
+                    width: 1.0,
+                    radius: 0.0.into(),
+                },
+                ..Default::default()
+            })
+            .into()
+    }
 
     fn view(&self) -> Element<'_, Message> {
         // 性能页图形摘要视图（大图右键进入）：白底单图无统计区
@@ -1218,9 +1539,14 @@ impl App {
             Page::Users => users::view(self),
             Page::History => history_page::view(self),
         };
-        let page = column![self.menu_bar(), self.tab_strip(), content]
-            .width(Fill)
-            .height(Fill);
+        let page = column![
+            self.menu_bar(),
+            self.tab_strip(),
+            content,
+            self.bottom_bar(),
+        ]
+        .width(Fill)
+        .height(Fill);
 
         // 1px 浅灰窗口内框：让白色内容与窗口外框、侧栏分隔形成清晰层次
         let page: Element<'_, Message> = container(page)
@@ -1245,10 +1571,14 @@ impl App {
             Some(MenuKind::UpdateSpeed) => Some(self.update_speed_menu()),
             Some(MenuKind::Options) => Some(self.options_menu()),
             Some(MenuKind::StartupPage) => Some(self.startup_page_menu()),
+            Some(MenuKind::About) => Some(self.about_menu()),
             _ => None,
         };
         let pos = dropdown_position(self.menu_open.unwrap_or(MenuKind::File));
-        let ctx_menu = perf::floating_ctx_menu(self);
+        let ctx_menu = match self.menu_open {
+            Some(MenuKind::ProcessCtx) => Some(process::ctx_menu(self)),
+            _ => perf::floating_ctx_menu(self),
+        };
         let base: Element<'_, Message> = match (dropdown, ctx_menu) {
             (Some(dropdown), _) => stack![
                 page,
@@ -1299,7 +1629,7 @@ impl App {
             }
             (None, None) => page,
         };
-        self.with_spin_banner(base)
+        self.with_spin_banner(with_toast(&self.toast, base))
     }
 
     /// 核心独占告警横幅：覆盖层显示在窗口右上角（不改变页面布局），
@@ -1386,10 +1716,34 @@ impl App {
 
     /// Win10 风格菜单栏：文件 | 选项 | 查看（白底、黑色 12px 文字、底部 2px 浅灰线）
     fn menu_bar(&self) -> Element<'_, Message> {
+        // 超级用户模式显著标志：菜单栏右侧橙红色徽章（仅 root 实例显示）
+        let superuser_badge: iced::Element<'_, Message> = if is_superuser() {
+            container(
+                text(t("超级用户", "Superuser"))
+                    .size(11)
+                    .font(UI_FONT_BOLD)
+                    .color(iced::Color::WHITE),
+            )
+            .padding(iced::Padding { top: 1.0, right: 7.0, bottom: 1.0, left: 7.0 })
+            .style(|_| container::Style {
+                background: Some(iced::Background::Color(iced::Color::from_rgb8(0xc7, 0x56, 0x00))),
+                border: iced::Border {
+                    radius: 2.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .into()
+        } else {
+            iced::widget::Space::new().width(0.0).height(0.0).into()
+        };
         let bar = row![
             self.menu_button(t("文件(F)", "File(F)"), MenuKind::File),
             self.menu_button(t("选项(O)", "Options(O)"), MenuKind::Options),
             self.menu_button(t("查看(V)", "View(V)"), MenuKind::Refresh),
+            self.menu_button(t("关于(A)", "About(A)"), MenuKind::About),
+            iced::widget::Space::new().width(iced::Length::Fill),
+            superuser_badge,
         ];
         // 菜单栏内容区固定 18px + 底部 2px 分隔线 = 20px（真机 y=31..50）
         let row_el = container(bar)
@@ -1441,15 +1795,79 @@ impl App {
             .into()
     }
 
-    /// 文件菜单：以管理员身份运行 / 退出（真实 Win10 项，“运行新任务”只会
+    /// 文件菜单：以超级用户身份运行 / 退出（真实 Win10 项，“运行新任务”只会
     /// 多开一个实例，已按需求移除）
     fn file_menu(&self) -> iced::Element<'_, Message> {
         menu_panel(
             vec![
-                menu_item(t("以管理员身份运行", "Run as administrator"), Message::RunAsAdmin),
+                menu_item(t("以超级用户身份运行", "Run as superuser"), Message::RunAsAdmin),
                 menu_item(t("退出", "Exit"), Message::ExitRequested),
             ],
         )
+    }
+
+    /// 关于菜单：显示软件名、版本号、GitHub 仓库链接、版权信息。
+    /// 对齐 Win10 任务管理器"关于"语义：只读信息，无交互操作。
+    fn about_menu(&self) -> iced::Element<'_, Message> {
+        let version = env!("CARGO_PKG_VERSION");
+        let github = REPO_URL;
+        let copyright = "Copyright (c) 2026 lockingxp · MIT License";
+
+        menu_panel(vec![
+            // 软件名 + 版本号（粗体标题）
+            container(
+                column![
+                    text("win10taskmon")
+                        .size(14)
+                        .font(UI_FONT_BOLD)
+                        .color(theme::TEXT),
+                    text(format!("v{version}"))
+                        .size(11)
+                        .font(UI_FONT)
+                        .color(theme::TEXT_DIM),
+                ]
+                .spacing(2),
+            )
+            .padding(iced::Padding { top: 4.0, right: 12.0, bottom: 4.0, left: 12.0 })
+            .width(Fill)
+            .into(),
+            // 分隔线
+            container(Space::new().width(Fill).height(1.0))
+                .style(|_| container::Style {
+                    background: Some(iced::Background::Color(theme::BORDER)),
+                    ..Default::default()
+                })
+                .width(Fill)
+                .into(),
+            // GitHub 仓库链接
+            container(
+                row![
+                    text(t("GitHub 仓库", "GitHub Repository"))
+                        .size(11)
+                        .font(UI_FONT)
+                        .color(theme::TEXT_DIM),
+                    Space::new().width(Fill),
+                    text(github)
+                        .size(11)
+                        .font(UI_FONT)
+                        .color(theme::ACCENT),
+                ]
+                .align_y(iced::alignment::Vertical::Center),
+            )
+            .padding(iced::Padding { top: 3.0, right: 12.0, bottom: 3.0, left: 12.0 })
+            .width(Fill)
+            .into(),
+            // 版权
+            container(
+                text(copyright)
+                    .size(10)
+                    .font(UI_FONT)
+                    .color(theme::TEXT_DIM),
+            )
+            .padding(iced::Padding { top: 2.0, right: 12.0, bottom: 4.0, left: 12.0 })
+            .width(Fill)
+            .into(),
+        ])
     }
 
     /// 查看菜单：对齐 Win10「立即刷新 / 更新速度 ▸」的级联结构
@@ -1658,6 +2076,9 @@ impl<Message> iced::widget::canvas::Program<Message> for TabBottomCover {
 }
 
 /// 菜单项固定高度（px）。与菜单项 button 的 height 一致，用于推算面板总高。
+/// 关于菜单展示的本仓库地址（非 Python 版剪贴板仓库）
+pub const REPO_URL: &str = "https://github.com/lockingxp/win10taskmon";
+
 pub const MENU_ITEM_H: f32 = 26.0;
 /// 菜单面板内边距（px）。
 pub const MENU_PAD: f32 = 4.0;
@@ -1679,6 +2100,7 @@ fn dropdown_position(kind: MenuKind) -> (f32, f32) {
     const FILE_LEFT: f32 = 4.0;
     const OPTIONS_LEFT: f32 = 56.0;
     const VIEW_LEFT: f32 = 109.0;
+    const ABOUT_LEFT: f32 = 162.0;
     let row_top = |row: usize| {
         MENU_TOP + BORDER + MENU_PAD + row as f32 * (MENU_ITEM_H + MENU_GAP)
     };
@@ -1686,6 +2108,7 @@ fn dropdown_position(kind: MenuKind) -> (f32, f32) {
         MenuKind::File => (MENU_TOP, FILE_LEFT),
         MenuKind::Options => (MENU_TOP, OPTIONS_LEFT),
         MenuKind::Refresh => (MENU_TOP, VIEW_LEFT),
+        MenuKind::About => (MENU_TOP, ABOUT_LEFT),
         // 「设置默认选项卡」在选项菜单右侧级联展开（重叠 2px，与 Win10 一致）
         MenuKind::StartupPage => (
             row_top(OPTIONS_DEFAULT_TAB_ROW),
@@ -1747,6 +2170,184 @@ pub fn dismiss_layer() -> iced::Element<'static, Message> {
         .on_press(Message::MenuClosed)
         .on_right_press(Message::MenuClosed)
         .into()
+}
+
+// ---------------- "以超级用户身份运行"辅助 ----------------
+
+/// 在 PATH 中查找可执行文件（返回完整路径）
+fn which(cmd: &str) -> Option<std::path::PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        let candidate = dir.join(cmd);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// "以超级用户身份运行"的实际实现（cfg(unix) 专用）。
+/// 返回 iced::Task<()>：成功时当前进程退出（不会返回），失败时返回带 toast 的 Task。
+fn run_as_admin_impl(app: &mut App) -> iced::Task<Message> {
+    // 1) 检查 pkexec 是否可用
+    if which("pkexec").is_none() {
+        app.toast = Some((
+            "未找到 pkexec：请安装 polkit-extras / polkit-1".to_string(),
+            true,
+        ));
+        return iced::Task::perform(
+            futures_timer::Delay::new(std::time::Duration::from_millis(3000)),
+            |_| Message::ClearToast,
+        );
+    }
+    // 2) 检查图形认证代理是否可用（无 auth agent 时 pkexec 不会弹认证窗，
+    //    用户会以为程序卡死）
+    if !auth_agent_available() {
+        app.toast = Some((
+            "未检测到图形认证代理（polkit-gnome/kde 等），请在图形会话中运行本程序"
+                .to_string(),
+            true,
+        ));
+        return iced::Task::perform(
+            futures_timer::Delay::new(std::time::Duration::from_millis(3000)),
+            |_| Message::ClearToast,
+        );
+    }
+    // 3) 拉起提权实例（pkexec 弹认证窗，通过后以 root 跑本进程）
+    let exe = std::env::current_exe()
+        .unwrap_or_else(|_| std::path::PathBuf::from("/proc/self/exe"));
+    // pkexec 默认净化环境会清掉 DISPLAY 等，导致提权实例 winit 创建事件循环
+    // 失败（"neither WAYLAND_DISPLAY nor DISPLAY is set"）。把 GUI 变量写到
+    // 运行时文件，由提权实例启动阶段白名单恢复。
+    let env_file = crate::taskbar::runtime_dir().join("elevated_env");
+    let env_keys = [
+        "DISPLAY",
+        "XAUTHORITY",
+        "WAYLAND_DISPLAY",
+        "XDG_SESSION_TYPE",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "XDG_RUNTIME_DIR",
+    ];
+    let env_text = env_keys
+        .iter()
+        .filter_map(|k| std::env::var(k).ok().map(|v| format!("{k}={v}\n")))
+        .collect::<String>();
+    let _ = std::fs::write(&env_file, env_text);
+    match std::process::Command::new("pkexec")
+        .arg(&exe)
+        .arg("--elevated-env")
+        .arg(&env_file)
+        .spawn()
+    {
+        Ok(mut child) => {
+            // spawn() 是非阻塞的：返回后 pkexec 还要连接 polkitd、
+            // 请求 auth agent 弹认证窗（需数百毫秒）。若当前实例立即
+            // exit，iced 回收 X 连接/会话资源，pkexec 认证窗来不及
+            // 初始化 → "无弹窗直接退出"。
+            // 修复：在后台线程持有并等待 pkexec 子进程，既保持当前
+            // 进程存活直到认证完成，又不阻塞 iced UI 主线程。
+            // pkexec 认证成功后 execve 为提权实例，故 child 即提权
+            // 实例本身：正常退出码 0 → 提权实例已关闭 → 本实例退出；
+            // 认证取消/失败（非 0）→ 本实例继续以普通权限运行。
+            std::thread::spawn(move || {
+                if child.wait().map(|s| s.success()).unwrap_or(false) {
+                    std::process::exit(0);
+                }
+            });
+            Task::none()
+        }
+        Err(e) => {
+            let msg = if e.kind() == std::io::ErrorKind::NotFound {
+                "pkexec 不可用（未安装 polkit-extras）".to_string()
+            } else {
+                format!("启动提权实例失败：{e}")
+            };
+            app.toast = Some((msg, true));
+            iced::Task::perform(
+                futures_timer::Delay::new(std::time::Duration::from_millis(3000)),
+                |_| Message::ClearToast,
+            )
+        }
+    }
+}
+
+/// 检查当前会话是否有图形化 polkit 认证代理可用。
+/// 判据：XDG_RUNTIME_DIR 存在且 /run/user/<uid> 可访问 —— 这是图形
+/// auth agent（polkit-gnome/polkita-kde/sshd 等）存在的必要条件。
+/// 无 auth agent 时 pkexec 不会弹认证窗，用户会以为程序卡死。
+#[cfg(unix)]
+fn auth_agent_available() -> bool {
+    let uid = unsafe { libc::getuid() };
+    let xdg = std::env::var("XDG_RUNTIME_DIR").unwrap_or_default();
+    let run_user = format!("/run/user/{uid}");
+    !xdg.is_empty() && std::path::Path::new(&xdg).is_dir()
+        || std::path::Path::new(&run_user).is_dir()
+}
+
+#[cfg(windows)]
+fn auth_agent_available() -> bool {
+    false
+}
+
+/// Toast 提示覆盖层：顶部固定位置、半透明底 + 左侧色条（错误橙红 / 普通蓝色），
+/// 3s 后自动清除（ClearToast）。对齐 Win10 通知横幅语义。
+fn with_toast<'a>(toast: &'a Option<(String, bool)>, base: Element<'a, Message>) -> Element<'a, Message> {
+    let Some((msg, is_err)) = toast else {
+        return base;
+    };
+    let accent = if *is_err {
+        iced::Color::from_rgb8(0xc7, 0x56, 0x00)
+    } else {
+        iced::Color::from_rgb8(0x00, 0x78, 0xd7)
+    };
+    let bg = if *is_err {
+        iced::Color::from_rgb8(0xfd, 0xf2, 0xec)
+    } else {
+        iced::Color::from_rgb8(0xf0, 0xf6, 0xff)
+    };
+    let border_c = if *is_err {
+        iced::Color::from_rgb8(0xe8, 0xc9, 0xa8)
+    } else {
+        iced::Color::from_rgb8(0xcc, 0xe0, 0xf5)
+    };
+    let inner = container(
+        row![
+            container(Space::new().width(3.0).height(Fill))
+                .style(move |_| container::Style {
+                    background: Some(accent.into()),
+                    ..Default::default()
+                }),
+            text(msg.as_str())
+                .size(12)
+                .font(UI_FONT)
+                .color(theme::TEXT),
+            Space::new().width(iced::Length::Fill),
+            button(text("✕".to_string()).size(11).font(UI_FONT))
+                .on_press(Message::ClearToast)
+                .padding([0, 4])
+                .style(|_, _| button::Style::default()),
+        ]
+        .spacing(8)
+        .align_y(iced::alignment::Vertical::Center),
+    )
+    .padding(iced::Padding { top: 8.0, right: 12.0, bottom: 8.0, left: 10.0 })
+    .width(Fill)
+    // 固定提示条高度：外层 stack 容器为 height(Fill)，若不限高，内部
+    // height(Fill) 的 3px 色条会把整条提示撑到全窗高并遮住主界面
+    .height(34.0);
+    let toast_box = container(inner).style(move |_| container::Style {
+        background: Some(bg.into()),
+        border: iced::Border {
+            color: border_c,
+            width: 1.0,
+            radius: 3.0.into(),
+        },
+        ..Default::default()
+    });
+    iced::widget::stack![base, container(toast_box).width(iced::Length::Fill).height(iced::Length::Fill)
+        .align_x(iced::alignment::Horizontal::Center)
+        .align_y(iced::alignment::Vertical::Top)]
+    .into()
 }
 
 /// 菜单面板：白底容器 + 1px 浅灰边框，不绘制阴影（规避 tiny-skia 脏矩形阴影叠加缺陷）。
@@ -1928,6 +2529,118 @@ fn spawn_taskbar_panel() {}
 #[cfg(windows)]
 fn stop_taskbar_panel() {}
 
+/// pid 能否安全传给 kill(2)：正值、非系统关键进程、且可无损转为 i32
+#[cfg(unix)]
+fn is_safe_pid(pid: u32) -> bool {
+    pid > 2 && pid < i32::MAX as u32
+}
+
+/// 读取 /proc/<pid>/stat 的 ppid（复用采集器解析，comm 含空格/括号亦正确）
+#[cfg(unix)]
+fn ppid_of(pid: u32, proc_root: &std::path::Path) -> Option<u32> {
+    let text = std::fs::read_to_string(proc_root.join(pid.to_string()).join("stat")).ok()?;
+    let (_, ppid, ..) = crate::collectors::proc_stat::parse_proc_stat(&text)?;
+    Some(ppid)
+}
+
+/// 读取 /proc/<pid>/stat 的 starttime（进程启动时刻，用于排除 1.5s 内的 PID 复用）
+#[cfg(unix)]
+fn proc_starttime(pid: u32, proc_root: &std::path::Path) -> Option<u64> {
+    let text = std::fs::read_to_string(proc_root.join(pid.to_string()).join("stat")).ok()?;
+    let (_, _, _, _, starttime, _) = crate::collectors::proc_stat::parse_proc_stat(&text)?;
+    Some(starttime)
+}
+
+/// 当前进程自身的祖先链（含自身）：结束进程树时若目标树命中其中任一 pid，
+/// 将拒绝执行，防止误杀本程序或导致整个桌面会话退出。
+#[cfg(unix)]
+fn self_ancestors() -> std::collections::HashSet<u32> {
+    use std::collections::HashSet;
+    let mut set = HashSet::new();
+    let mut cur = std::process::id();
+    let proc_root = std::path::Path::new("/proc");
+    for _ in 0..64 {
+        if !set.insert(cur) {
+            break;
+        }
+        match ppid_of(cur, proc_root) {
+            Some(ppid) if ppid > 0 && ppid != cur => cur = ppid,
+            _ => break,
+        }
+    }
+    set
+}
+
+/// 从 /proc 构建 ppid → 直接子进程列表
+#[cfg(unix)]
+fn proc_children(proc_root: &std::path::Path) -> std::collections::HashMap<u32, Vec<u32>> {
+    use std::collections::HashMap;
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    let Ok(entries) = std::fs::read_dir(proc_root) else {
+        return children;
+    };
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(text) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        if let Some((_, ppid, ..)) = crate::collectors::proc_stat::parse_proc_stat(&text) {
+            children.entry(ppid).or_default().push(pid);
+        }
+    }
+    children
+}
+
+/// BFS 收集以 root 为根的整棵进程树，返回 (pid, 深度)，含 root 自身。
+/// visited 保证异常拓扑（环/自指）不死循环。
+#[cfg(unix)]
+fn collect_tree_with_depth(root: u32, proc_root: &std::path::Path) -> Vec<(u32, u32)> {
+    use std::collections::{HashSet, VecDeque};
+    let children = proc_children(proc_root);
+    let mut out = Vec::new();
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert(root);
+    queue.push_back((root, 0u32));
+    while let Some((pid, depth)) = queue.pop_front() {
+        out.push((pid, depth));
+        if let Some(kids) = children.get(&pid) {
+            for &kid in kids {
+                if visited.insert(kid) {
+                    queue.push_back((kid, depth + 1));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 当前是否以超级用户（root）身份运行
+#[cfg(unix)]
+pub(crate) fn is_superuser() -> bool {
+    unsafe { libc::geteuid() == 0 }
+}
+
+#[cfg(windows)]
+pub(crate) fn is_superuser() -> bool {
+    false
+}
+
+/// 主窗口标题：超级用户模式附带显著标识（托盘激活定位共用此标题）
+pub(crate) fn window_title_text() -> String {
+    if is_superuser() {
+        t("任务管理器 [超级用户]", "Task Manager [Superuser]").to_string()
+    } else {
+        t("任务管理器", "Task Manager").to_string()
+    }
+}
+
 /// 入口
 pub fn run() -> iced::Result {
     let cjk_font = load_cjk_font();    crate::i18n::init(!cjk_font.is_empty());
@@ -1952,10 +2665,19 @@ pub fn run() -> iced::Result {
     // 合并，任务栏显示通用齿轮图标并与固定图标分成两项，点击固定图标也无法聚焦实例。
     // 与 .desktop 的 StartupWMClass=win10taskmon 保持一致；另外两个辅助面板各自使用
     // 独立 application_id，不会被归到同一组。
+    // 内嵌原创拟物应用图标（packaging/icon_128.png，与 .desktop/deb 图标同源）：
+    // 直接写入窗口 _NET_WM_ICON，即使本机未安装图标主题缓存，标题栏与任务栏
+    // 也不会退回系统通用齿轮图标。
+    let window_icon = iced::window::icon::from_file_data(
+        include_bytes!("../../packaging/icon_128.png"),
+        None,
+    )
+    .ok();
     #[allow(unused_mut)] // 仅 Unix 分支写入 application_id
     let mut window_settings = iced::window::Settings {
         size: iced::Size::new(w, h),
         resizable: true,
+        icon: window_icon,
         ..Default::default()
     };
     #[cfg(unix)]
@@ -1965,7 +2687,7 @@ pub fn run() -> iced::Result {
     let mut app = iced::application(App::new, App::update, App::view)
         .subscription(App::subscription)
         .theme(app_theme)
-        .title(t("任务管理器", "Task Manager"))
+        .title(|_: &App| window_title_text())
         .window(window_settings)
         .centered()
         .default_font(UI_FONT);
@@ -2032,5 +2754,102 @@ mod tests {
         assert!(desktop.contains("Icon=win10taskmon"));
         assert!(desktop.contains(&format!("StartupWMClass={APP_WM_CLASS}")));
         assert!(desktop.contains("Exec=win10taskmon"));
+    }
+
+    /// 主窗口内嵌的图标须为原创拟物图标的 128×128 PNG（与 deb/.desktop 同源），
+    /// 防止回退到旧的低分辨率图标或系统齿轮图标。
+    #[test]
+    fn test_embedded_window_icon_is_skeuomorphic_128px() {
+        let png = include_bytes!("../../packaging/icon_128.png");
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n", "窗口图标应为 PNG");
+        let w = u32::from_be_bytes([png[16], png[17], png[18], png[19]]);
+        let h = u32::from_be_bytes([png[20], png[21], png[22], png[23]]);
+        assert_eq!((w, h), (128, 128), "窗口内嵌图标应为 128×128");
+        // 原创拟物图标 128×128 约 21 KB；旧版 256×256 仅 2.5 KB，可据此防止误回退
+        assert!(png.len() > 15_000, "窗口图标疑似回退为旧版低细节图标");
+    }
+
+    /// 关于菜单须指向本仓库 win10taskmon，而非 Python 版剪贴板仓库
+    #[test]
+    fn test_about_menu_links_to_this_repo() {
+        assert_eq!(REPO_URL, "https://github.com/lockingxp/win10taskmon");
+        assert!(!REPO_URL.contains("winv-clipboard"));
+    }
+
+    #[cfg(unix)]
+    fn write_fake_proc(dir: &std::path::Path, pid: u32, comm: &str, ppid: u32) {
+        let entry = dir.join(pid.to_string());
+        std::fs::create_dir_all(&entry).unwrap();
+        // rest: [0]=state, [1]=ppid, 后续补足 ≥22 项供 parse_proc_stat 使用
+        let stat = format!("{pid} ({comm}) S {ppid} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0");
+        std::fs::write(entry.join("stat"), stat).unwrap();
+    }
+
+    /// 进程树收集：comm 含空格/括号时仍正确解析 ppid，并按深度层级收集后代
+    #[cfg(unix)]
+    #[test]
+    fn test_collect_tree_with_depth_parses_comm_and_hierarchy() {
+        let dir = std::env::temp_dir().join(format!("win10taskmon_tree_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_fake_proc(&dir, 100, "my app (v2)", 1);
+        write_fake_proc(&dir, 200, "child-a", 100);
+        write_fake_proc(&dir, 300, "child-a-1", 200);
+        write_fake_proc(&dir, 400, "child-b", 100);
+        write_fake_proc(&dir, 999, "unrelated", 500);
+
+        let mut tree = collect_tree_with_depth(100, &dir);
+        tree.sort_by_key(|&(p, _)| p);
+        assert_eq!(tree, vec![(100, 0), (200, 1), (300, 2), (400, 1)]);
+        assert_eq!(ppid_of(100, &dir), Some(1));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 异常拓扑（父子互指成环）不得死循环
+    #[cfg(unix)]
+    #[test]
+    fn test_collect_tree_handles_cycle() {
+        let dir = std::env::temp_dir().join(format!("win10taskmon_cycle_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_fake_proc(&dir, 100, "a", 200);
+        write_fake_proc(&dir, 200, "b", 100);
+
+        let mut tree = collect_tree_with_depth(100, &dir);
+        tree.sort_by_key(|&(p, _)| p);
+        assert_eq!(tree, vec![(100, 0), (200, 1)]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 安全护栏：pid≤2 与超 i32 范围的 pid 一律拒绝传给 kill(2)
+    #[cfg(unix)]
+    #[test]
+    fn test_is_safe_pid_rejects_critical_and_overflow() {
+        assert!(!is_safe_pid(0));
+        assert!(!is_safe_pid(1));
+        assert!(!is_safe_pid(2));
+        assert!(is_safe_pid(3));
+        assert!(!is_safe_pid(i32::MAX as u32 + 1));
+    }
+
+    /// 自身祖先链至少包含当前进程自身
+    #[cfg(unix)]
+    #[test]
+    fn test_self_ancestors_contains_current_pid() {
+        assert!(self_ancestors().contains(&std::process::id()));
+    }
+
+    /// starttime 解析正确，可用于区分 PID 复用
+    #[cfg(unix)]
+    #[test]
+    fn test_proc_starttime_detects_pid_reuse() {
+        let dir = std::env::temp_dir().join(format!("win10taskmon_st_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("777")).unwrap();
+        // rest[19] = starttime：state/ppid 后 18 个 0，再写 12345
+        let stat = "777 (reused (v1)) S 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 12345 0 0 0 0";
+        std::fs::write(dir.join("777/stat"), stat).unwrap();
+        assert_eq!(proc_starttime(777, &dir), Some(12345));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

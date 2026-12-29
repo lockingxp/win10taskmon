@@ -77,5 +77,6 @@ assets = [
     ["packaging/icon_64.png", "usr/share/icons/hicolor/64x64/apps/win10taskmon.png", "644"],
     ["packaging/icon_48.png", "usr/share/icons/hicolor/48x48/apps/win10taskmon.png", "644"],
     ["packaging/icon_32.png", "usr/share/icons/hicolor/32x32/apps/win10taskmon.png", "644"],
+    ["packaging/win10taskmon.policy", "usr/share/polkit-1/localauthority/50-win10taskmon.policy", "644"],
     ["README.md", "usr/share/doc/win10taskmon/", "644"],
 ]

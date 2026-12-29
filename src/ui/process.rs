@@ -2,13 +2,14 @@
 //! - 列头带全机聚合值与迷你进度条（CPU/内存/磁盘/网络），点击排序
 //! - 进程分组：应用 / 后台进程 / 系统进程（内核线程），可折叠
 //! - 数值单元格热力图（白→黄→橙→红，占用越高颜色越深）
-//! - 底部右侧"结束任务"标准灰按钮（先 SIGTERM，1.5s 后仍存活则 SIGKILL）
+//! - 底部左下"^ 简略信息"由主窗口全局底栏提供；进程结束操作仅在行右键菜单中
+//!   （"结束进程" / "结束进程树"，先 SIGTERM，1.5s 后仍存活则 SIGKILL）
 
 use crate::i18n::t;
 use std::collections::HashMap;
 
 use iced::alignment::Vertical;
-use iced::widget::{button, column, container, row, scrollable, text, Space, Stack};
+use iced::widget::{button, column, container, mouse_area, row, scrollable, text, Space, Stack};
 use iced::{color, Fill};
 
 use super::graph::UI_FONT;
@@ -84,16 +85,54 @@ fn group_of(p: &ProcessRow) -> Group {
 pub fn view(app: &App) -> iced::Element<'_, Message> {
     let header = header_row(app);
     let list = grouped_list(app);
-    let footer = footer_bar(app);
 
-    column![
-        header,
-        scrollable(container(list).padding([2, 0])).height(Fill),
-        footer,
+    column![header, scrollable(container(list).padding([2, 0])).height(Fill)]
+        .width(Fill)
+        .height(Fill)
+        .into()
+}
+
+/// 进程行右键菜单（Win10 原版口径：结束进程 / 结束进程树，无底部结束任务按钮）
+pub fn ctx_menu(app: &App) -> (iced::Element<'_, Message>, f32) {
+    use super::{ctx_menu_panel, MENU_GAP, MENU_ITEM_H, MENU_PAD};
+    let enabled = app.selected_process.is_some();
+    let col = column![
+        menu_item_style_enabled(
+            t("结束进程", "End process"),
+            enabled,
+            Message::KillSelected,
+        ),
+        menu_item_style_enabled(
+            t("结束进程树", "End process tree"),
+            enabled,
+            Message::KillProcessTree,
+        ),
     ]
-    .width(Fill)
-    .height(Fill)
-    .into()
+    .spacing(MENU_GAP);
+    let panel_h = MENU_ITEM_H * 2.0 + MENU_GAP + MENU_PAD * 2.0;
+    (ctx_menu_panel(col, panel_h), panel_h)
+}
+
+/// 带禁用态的菜单项（无选中进程时灰显）
+fn menu_item_style_enabled(
+    label: &'static str,
+    enabled: bool,
+    msg: Message,
+) -> iced::Element<'static, Message> {
+    use super::{menu_item_style, MENU_ITEM_H};
+    button(text(label.to_string()).size(12).font(UI_FONT))
+        .padding([5, 12])
+        .width(Fill)
+        .height(MENU_ITEM_H)
+        .on_press_maybe(enabled.then_some(msg))
+        .style(move |theme, status| {
+            let mut s = menu_item_style(theme, status);
+            if !enabled {
+                s.text_color = theme::BTN_DISABLED_TEXT;
+            }
+            s
+        })
+        .into()
 }
 
 // ---------------- 列头 ----------------
@@ -465,7 +504,8 @@ fn process_row<'a>(
         }
     });
 
-    row![
+    mouse_area(
+        row![
         name_cell,
         value_cell(format!("{:.1}%", p.cpu), heat_frac(p.cpu / 100.0), selected),
         value_cell(
@@ -485,7 +525,9 @@ fn process_row<'a>(
         value_cell("—".to_string(), None, selected),
     ]
     .spacing(0)
-    .width(Fill)
+    .width(Fill),
+    )
+    .on_right_press(Message::ProcessCtxOpened(p.pid))
     .into()
 }
 
@@ -546,46 +588,6 @@ fn value_cell(value: String, heat: Option<f32>, selected: bool) -> iced::Element
     .into()
 }
 
-// ---------------- 底部 ----------------
-
-fn footer_bar(app: &App) -> iced::Element<'_, Message> {
-    // 真机底部：左下"^ 简略信息(D)"切换按钮，右下"结束任务"
-    let toggle = win_button(
-        if app.proc_summary {
-            t("详细信息(D)", "Details(D)")
-        } else {
-            t("^ 简略信息(D)", "^ Fewer details(D)")
-        },
-        true,
-        Message::ProcSummaryToggled(!app.proc_summary),
-    );
-
-    container(
-        row![
-            toggle,
-            Space::new().width(Fill),
-            win_button(
-                t("结束任务", "End task"),
-                app.selected_process.is_some(),
-                Message::KillSelected,
-            ),
-        ]
-        .align_y(Vertical::Center),
-    )
-    .padding([6, 10])
-    .style(|_| container::Style {
-        background: Some(iced::Background::Color(theme::WINDOW_BG)),
-        border: iced::Border {
-            color: theme::BORDER,
-            width: 1.0,
-            radius: 0.0.into(),
-        },
-        ..Default::default()
-    })
-    .width(Fill)
-    .into()
-}
-
 /// 进程页简略信息折叠视图（真机"简略信息"口径，默认窗口 365x365）：
 /// 只显示应用分组的进程行（无分组头），底部"详细信息(D)"切回完整模式
 pub fn summary_view(app: &App) -> iced::Element<'_, Message> {
@@ -617,42 +619,40 @@ pub fn summary_view(app: &App) -> iced::Element<'_, Message> {
     // 真机折叠视图口径：只显示名称列（图标 + 进程名），无数值列
     for p in rows {
         let selected = app.selected_process == Some(p.pid);
-        let name_cell = button(
-            container(
-                row![proc_icon(), text(p.name.clone()).size(12).font(UI_FONT)].spacing(6),
+        let name_cell = mouse_area(
+            button(
+                container(
+                    row![proc_icon(), text(p.name.clone()).size(12).font(UI_FONT)].spacing(6),
+                )
+                .width(Fill)
+                .align_x(iced::alignment::Horizontal::Left),
             )
+            .padding([3, 8])
             .width(Fill)
-            .align_x(iced::alignment::Horizontal::Left),
+            .on_press(Message::ProcessSelected(Some(p.pid)))
+            .style(move |_theme, status| {
+                let bg = match (selected, status) {
+                    (true, _) => Some(theme::SELECT_BG),
+                    (false, button::Status::Hovered) => Some(theme::ROW_HOVER),
+                    _ => None,
+                };
+                button::Style {
+                    background: bg.map(iced::Background::Color),
+                    text_color: theme::TEXT,
+                    border: iced::Border::default(),
+                    ..Default::default()
+                }
+            }),
         )
-        .padding([3, 8])
-        .width(Fill)
-        .on_press(Message::ProcessSelected(Some(p.pid)))
-        .style(move |_theme, status| {
-            let bg = match (selected, status) {
-                (true, _) => Some(theme::SELECT_BG),
-                (false, button::Status::Hovered) => Some(theme::ROW_HOVER),
-                _ => None,
-            };
-            button::Style {
-                background: bg.map(iced::Background::Color),
-                text_color: theme::TEXT,
-                border: iced::Border::default(),
-                ..Default::default()
-            }
-        });
+        .on_right_press(Message::ProcessCtxOpened(p.pid));
         col = col.push(name_cell);
     }
 
     let list = scrollable(container(col).width(Fill)).height(Fill);
     let footer = container(
         row![
-            win_button(t("详细信息(D)", "Details(D)"), true, Message::ProcSummaryToggled(false)),
+            win_button(t("详细信息", "Details"), true, Message::ProcSummaryToggled(false)),
             Space::new().width(Fill),
-            win_button(
-                t("结束任务", "End task"),
-                app.selected_process.is_some(),
-                Message::KillSelected,
-            ),
         ]
         .align_y(Vertical::Center),
     )
