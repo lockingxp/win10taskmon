@@ -1607,8 +1607,12 @@ impl App {
                     layers.push((self.dropdown_for(sub), dropdown_position(sub)));
                     layers
                 }
-                Some(kind) => vec![(self.dropdown_for(kind), dropdown_position(kind))],
-                None => Vec::new(),
+                // 仅顶部菜单栏下拉走下拉层；右键菜单（ProcessCtx / 性能页各类 Ctx）
+                // 保持空，才能进入下方 ctx_menu 固定位置渲染分支
+                Some(kind) if is_top_dropdown(kind) => {
+                    vec![(self.dropdown_for(kind), dropdown_position(kind))]
+                }
+                _ => Vec::new(),
             };
         let ctx_menu = match self.menu_open {
             Some(MenuKind::ProcessCtx) => Some(process::ctx_menu(self)),
@@ -2127,6 +2131,14 @@ pub const VIEW_UPDATE_SPEED_ROW: usize = 1;
 /// 子菜单的纵向坐标由所属菜单的行索引与菜单项高度常量推算，
 /// 重排菜单项或增删分隔线时只需同步行索引常量，避免硬编码像素错位。
 /// 级联子菜单所属的父菜单：悬停展开子菜单时父菜单须保持显示。
+/// 顶部菜单栏下拉种类；右键菜单须返回 false 以走 ctx_menu 渲染分支
+fn is_top_dropdown(kind: MenuKind) -> bool {
+    matches!(
+        kind,
+        MenuKind::File | MenuKind::Options | MenuKind::Refresh | MenuKind::About
+    )
+}
+
 fn parent_of_submenu(kind: MenuKind) -> Option<MenuKind> {
     match kind {
         MenuKind::StartupPage => Some(MenuKind::Options),
@@ -2940,5 +2952,27 @@ mod tests {
         assert_eq!(parent_of_submenu(MenuKind::UpdateSpeed), Some(MenuKind::Refresh));
         assert_eq!(parent_of_submenu(MenuKind::Options), None);
         assert_eq!(parent_of_submenu(MenuKind::File), None);
+    }
+
+    /// 右键菜单不参与顶部下拉层渲染，否则空下拉层会顶掉 ctx_menu 分支
+    #[test]
+    fn test_context_menus_not_in_top_dropdown() {
+        for kind in [
+            MenuKind::ProcessCtx,
+            MenuKind::SidebarCtx,
+            MenuKind::DetailCtx,
+            MenuKind::CpuCtx,
+            MenuKind::SummaryCtx,
+        ] {
+            assert!(!is_top_dropdown(kind), "{kind:?} 不应进入顶部下拉层");
+        }
+        for kind in [
+            MenuKind::File,
+            MenuKind::Options,
+            MenuKind::Refresh,
+            MenuKind::About,
+        ] {
+            assert!(is_top_dropdown(kind), "{kind:?} 应进入顶部下拉层");
+        }
     }
 }
