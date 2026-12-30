@@ -16,6 +16,8 @@
 use super::{paste_cmd_path, ClipKind};
 use crate::clipboard::xtest::XTest;
 use crate::taskbar::runtime_dir;
+use std::os::unix::io::AsRawFd;
+use std::os::unix::net::UnixDatagram;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -144,8 +146,8 @@ fn toggle_panel() {
 const POLL_MS: u64 = 120;
 /// 粘回活跃期的短轮询粒度：面板退出事件驱动下，用更细粒度降低等待抖动
 const POLL_MS_PASTE: u64 = 20;
-/// owner 轮询间隔（每 N 轮检查一次，≈0.6s，对齐原项目轮询节奏）
-const OWNER_POLL_ROUNDS: u32 = 5;
+/// owner 轮询周期（时间驱动 ≈0.6s，避免 socket/事件唤醒加速采集节奏）
+const OWNER_POLL_MS: u64 = 600;
 /// 主动内容轮询周期（每 N 次 owner 检查无条件 convert TARGETS 抓一次内容，
 /// 按内容 hash 去重；N=5 时约 3s 一次）。同一窗口连续复制（如浏览器里
 /// 多次 Ctrl+C、UKUI 剪贴板代理窗口）时 owner 不变，仅靠 owner 变化触发
@@ -325,6 +327,22 @@ fn run() {
     }
     let _ = conn.flush();
 
+    // 粘回即时通知 socket：面板点击后直接发包，poll 立即唤醒，消除文件轮询延迟
+    let sock_path = super::paste_sock_path();
+    let _ = std::fs::remove_file(&sock_path);
+    let paste_sock = match UnixDatagram::bind(&sock_path) {
+        Ok(s) => {
+            let _ = s.set_nonblocking(true);
+            Some(s)
+        }
+        Err(e) => {
+            eprintln!("[clipboard] 粘回 socket 绑定失败: {e}（回退文件轮询）");
+            None
+        }
+    };
+    let x11_fd = conn.stream().as_raw_fd();
+    let sock_fd = paste_sock.as_ref().map(|s| s.as_raw_fd());
+
     let mut last_owner: u32 = x11rb::NONE;
     let mut capture: Option<Capture> = None;
     let mut paste_trigger: Option<PasteTrigger> = None;
@@ -332,8 +350,12 @@ fn run() {
     let mut ownership: Option<OwnershipGuard> = None;
     let mut merge: Option<(u64, Instant)> = None;
     let mut content_round: u32 = 0;
-    let mut round: u32 = OWNER_POLL_ROUNDS; // 首轮立即采当前剪贴板
+    // 首轮立即采当前剪贴板；时间驱动，避免事件唤醒加速采集
+    let mut last_owner_poll = Instant::now() - Duration::from_millis(OWNER_POLL_MS);
     let mut child_reap_pending = false; // 本轮回是否收割到子进程退出（粘回即时触发信号）
+    // 呼出面板前记录的焦点窗口；粘回注入前显式 set_input_focus 恢复，
+    // 对齐 Python 版 WinVController._saved_focus，避免焦点落空重试
+    let mut saved_focus: Option<u32> = None;
 
     loop {
         if MONITOR_STOP.load(Ordering::SeqCst) {
@@ -350,6 +372,17 @@ fn run() {
                         if Some(ev.detail) == keycode_v
                             && (u16::from(ev.state) & hotkey_mod) == hotkey_mod
                         {
+                            // 呼出面板前记录焦点窗口（此时焦点仍在目标应用），
+                            // 供粘回注入前显式恢复，避免被动等 WM 切焦点导致落空
+                            if !panel_alive() {
+                                saved_focus = conn
+                                    .get_input_focus()
+                                    .ok()
+                                    .and_then(|c| c.reply().ok())
+                                    .map(|r| r.focus)
+                                    .filter(|&f| f != x11rb::NONE && f != 1);
+                                dbg_clip(&format!("saved_focus={:?}", saved_focus));
+                            }
                             toggle_panel();
                         }
                     }
@@ -421,10 +454,9 @@ fn run() {
             }
         }
 
-        // ---- owner 轮询采集 + 主动内容轮询 ----
-        round += 1;
-        if round >= OWNER_POLL_ROUNDS {
-            round = 0;
+        // ---- owner 轮询采集 + 主动内容轮询（时间驱动 ≈600ms）----
+        if last_owner_poll.elapsed() >= Duration::from_millis(OWNER_POLL_MS) {
+            last_owner_poll = Instant::now();
             if let Some(reply) = conn
                 .get_selection_owner(a_clipboard)
                 .ok()
@@ -508,6 +540,18 @@ fn run() {
                 }
                 PastePhase::Settling => {
                     if p.since.elapsed() >= Duration::from_millis(PASTE_SETTLE_MS) {
+                        // 显式恢复焦点到呼出面板前的目标窗口（对齐 Python 版
+                        // set_focus_window(saved_focus)），避免被动等 WM 切焦点
+                        // 导致 Ctrl+V 打进「任务管理器」等错误窗口而落空。
+                        if let Some(focus) = saved_focus {
+                            let _ = conn.set_input_focus(
+                                InputFocus::POINTER_ROOT,
+                                focus,
+                                x11rb::CURRENT_TIME,
+                            );
+                            let _ = conn.flush();
+                            dbg_clip(&format!("set_input_focus={focus:#x}"));
+                        }
                         dbg_clip("inject ctrl+v start");
                         if let Some(ref xt) = xtest {
                             xt.inject_ctrl_v();
@@ -529,9 +573,10 @@ fn run() {
             }
         }
 
-        // ---- 面板粘回命令文件 ----
+        // ---- 面板粘回命令（socket 即时通知优先，文件回退）----
         if paste_trigger.is_none() {
-            if let Some((id, kind)) = read_paste_cmd() {
+            let cmd = read_paste_sock(&paste_sock).or_else(read_paste_cmd);
+            if let Some((id, kind)) = cmd {
                 dbg_clip(&format!("read_paste_cmd ok id={id} kind={kind:?}"));
                 if let Some(data) = super::read_blob(&id) {
                     // 接管 CLIPBOARD 所有权，后续 SelectionRequest 由我们持续应答
@@ -556,13 +601,29 @@ fn run() {
         // 收割退出的面板进程，防僵尸堆积干扰判活；其退出是粘回的即时触发信号
         child_reap_pending = reap_children();
 
-        // 粘回活跃期（有待注入触发）缩短轮询粒度，降低等待抖动
-        let poll = if paste_trigger.is_some() {
-            POLL_MS_PASTE
+        // 用 poll 同时等待 X11 连接与粘回 socket：命令包/X 事件即时唤醒，
+        // 消除 120ms 文件轮询量化；超时仅作 stop/状态机推进的兜底节拍。
+        let timeout_ms = if paste_trigger.is_some() {
+            POLL_MS_PASTE as i32
         } else {
-            POLL_MS
+            POLL_MS as i32
         };
-        std::thread::sleep(Duration::from_millis(poll));
+        let mut pfds = vec![libc::pollfd {
+            fd: x11_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        }];
+        if let Some(sfd) = sock_fd {
+            pfds.push(libc::pollfd {
+                fd: sfd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        unsafe {
+            libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms);
+        }
+        // socket 可读时立即排空（下一轮开头即处理，避免等到 poll 超时）
     }
     // 释放热键 grab 由连接关闭自动完成
 }
@@ -889,11 +950,25 @@ fn on_selection_request(
 }
 
 
-/// 读面板粘回命令文件（{"id":..,"kind":..}），读完即删
+/// 从Unix datagram socket 排空读取面板粘回命令（即时通知，无轮询延迟）
+fn read_paste_sock(sock: &Option<UnixDatagram>) -> Option<(String, ClipKind)> {
+    let s = sock.as_ref()?;
+    let mut buf = [0u8; 512];
+    let (n, _) = s.recv_from(&mut buf).ok()?;
+    let text = std::str::from_utf8(&buf[..n]).ok()?;
+    parse_paste_cmd(text)
+}
+
+/// 读面板粘回命令文件（{"id":..,"kind":..}），读完即删（socket 不可用时的回退）
 fn read_paste_cmd() -> Option<(String, ClipKind)> {
     let path: PathBuf = paste_cmd_path();
     let text = std::fs::read_to_string(&path).ok()?;
     let _ = std::fs::remove_file(&path);
+    parse_paste_cmd(&text)
+}
+
+/// 解析命令 JSON（{"id":"..","kind":".."}）
+fn parse_paste_cmd(text: &str) -> Option<(String, ClipKind)> {
     let id = text
         .split("\"id\":\"")
         .nth(1)?

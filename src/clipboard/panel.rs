@@ -335,14 +335,24 @@ impl ClipPanel {
             }
             Message::PinFilterToggled => self.pin_only = !self.pin_only,
             Message::Paste(id, kind) => {
-                // 写 paste_cmd.json 后立即退出。
-                // monitor 接管 CLIPBOARD 所有权 → 等待面板退出 + 焦点回到
-                // 目标窗口 → XTest 直连注入 Ctrl+V（不依赖 xdotool）。
+                // 优先用 Unix datagram socket 即时通知 monitor（无 120ms 轮询量化），
+                // 失败再回退写 paste_cmd.json。随后立即退出，焦点回到目标窗口。
                 let cmd = format!("{{\"id\":\"{}\",\"kind\":\"{}\"}}", id, kind.as_str());
-                if let Some(dir) = super::paste_cmd_path().parent() {
-                    let _ = std::fs::create_dir_all(dir);
+                #[cfg(unix)]
+                let socket_sent = {
+                    use std::os::unix::net::UnixDatagram;
+                    UnixDatagram::unbound()
+                        .and_then(|s| s.send_to(cmd.as_bytes(), super::paste_sock_path()))
+                        .is_ok()
+                };
+                #[cfg(not(unix))]
+                let socket_sent = false;
+                if !socket_sent {
+                    if let Some(dir) = super::paste_cmd_path().parent() {
+                        let _ = std::fs::create_dir_all(dir);
+                    }
+                    let _ = std::fs::write(super::paste_cmd_path(), cmd);
                 }
-                let _ = std::fs::write(super::paste_cmd_path(), cmd);
                 std::process::exit(0);
             }
             Message::PinToggled(id) => super::toggle_pinned(&id),

@@ -127,9 +127,16 @@ pub fn index_path() -> PathBuf {
     store_dir().join("index.jsonl")
 }
 
-/// 粘回命令文件（面板 → monitor 线程的通信通道）
+/// 粘回命令文件（面板 → monitor 线程的通信通道，兼容 fallback）
 pub fn paste_cmd_path() -> PathBuf {
     crate::taskbar::runtime_dir().join("clipboard_paste.json")
+}
+
+/// 粘回即时通知 socket（Unix datagram，面板点击后直接发包唤醒 monitor，
+/// 消除命令文件 120ms 轮询量化延迟；对齐 Python 版单进程即时 set_clipboard）
+#[cfg(unix)]
+pub fn paste_sock_path() -> PathBuf {
+    crate::taskbar::runtime_dir().join("clipboard_paste.sock")
 }
 
 // ---------------- JSON 行编解码（手工，不引 serde） ----------------
