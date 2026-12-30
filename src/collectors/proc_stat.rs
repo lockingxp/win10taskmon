@@ -946,7 +946,7 @@ impl ProcStatCollector {
 
     /// 接口 IP 地址（getifaddrs）：返回（IPv4, IPv6）
     fn read_iface_addrs(iface: &str) -> (String, String) {
-        use std::net::{Ipv4Addr, Ipv6Addr};
+        use std::net::Ipv6Addr;
         if iface.is_empty() {
             return (String::new(), String::new());
         }
@@ -964,7 +964,7 @@ impl ProcStatCollector {
                     match (*fa.ifa_addr).sa_family as u32 {
                         f if f == libc::AF_INET as u32 => {
                             let sin = fa.ifa_addr as *const libc::sockaddr_in;
-                            v4 = Ipv4Addr::from((*sin).sin_addr.s_addr).to_string();
+                            v4 = ipv4_from_s_addr((*sin).sin_addr.s_addr);
                         }
                         f if f == libc::AF_INET6 as u32 => {
                             let sin = fa.ifa_addr as *const libc::sockaddr_in6;
@@ -1197,6 +1197,15 @@ impl ProcStatCollector {
         snap.cpu.process_count = rows.len();
         snap.processes = rows;
     }
+}
+
+/// 将 `sockaddr_in.sin_addr.s_addr`（网络字节序 u32）转为点分十进制字符串。
+///
+/// `s_addr` 按大端存放，必须先经 `u32::from_be`（等价 `ntohl`）转为主机序；
+/// 否则 `Ipv4Addr::from(u32)` 按主机序的高低字节拆成 a.b.c.d，在小端主机上
+/// 会导致四个字节倒序（例如 192.168.137.1 显示为 1.137.168.192）。
+fn ipv4_from_s_addr(s_addr: u32) -> String {
+    std::net::Ipv4Addr::from(u32::from_be(s_addr)).to_string()
 }
 
 impl MetricSource for ProcStatCollector {
@@ -1546,5 +1555,26 @@ mod tests {
         assert_eq!(name, "eth0");
         assert_eq!(rx, 123456789);
         assert_eq!(tx, 987654321);
+    }
+
+    #[test]
+    fn test_ipv4_from_s_addr_network_order() {
+        // sockaddr_in.sin_addr.s_addr 在网络字节序内存中依次存放四个八位组；
+        // 用 from_ne_bytes 模拟「从该内存按本机字节序读出 u32」的结果。
+        for octets in [
+            [192, 168, 137, 1],
+            [10, 0, 0, 1],
+            [127, 0, 0, 1],
+            [172, 16, 254, 200],
+            [8, 8, 8, 8],
+        ] {
+            let s_addr = u32::from_ne_bytes(octets);
+            let expected = octets
+                .iter()
+                .map(|b| b.to_string())
+                .collect::<Vec<_>>()
+                .join(".");
+            assert_eq!(ipv4_from_s_addr(s_addr), expected);
+        }
     }
 }
