@@ -118,9 +118,15 @@ fn panel_alive() -> bool {
 /// 收割已退出的子进程（面板由本进程 spawn，SIGTERM 后若不 waitpid
 /// 会变成僵尸，占用 pid 且干扰 panel_alive 判活）。每轮循环调用，
 /// WNOHANG 无子进程可收时立即返回。
-fn reap_children() {
+/// 返回是否有子进程被收割——粘回等待面板退出时，可作为即时触发信号，
+/// 避免固定轮询粒度造成的额外延迟。
+fn reap_children() -> bool {
     unsafe {
-        while libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) > 0 {}
+        let mut any = false;
+        while libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) > 0 {
+            any = true;
+        }
+        any
     }
 }
 
@@ -136,6 +142,8 @@ fn toggle_panel() {
 // ---------------- 主循环 ----------------
 
 const POLL_MS: u64 = 120;
+/// 粘回活跃期的短轮询粒度：面板退出事件驱动下，用更细粒度降低等待抖动
+const POLL_MS_PASTE: u64 = 20;
 /// owner 轮询间隔（每 N 轮检查一次，≈0.6s，对齐原项目轮询节奏）
 const OWNER_POLL_ROUNDS: u32 = 5;
 /// 主动内容轮询周期（每 N 次 owner 检查无条件 convert TARGETS 抓一次内容，
@@ -176,8 +184,10 @@ struct PasteTrigger {
 
 /// 等待面板退出的上限：超过后强制进入稳定期，避免面板异常时永久卡住
 const PASTE_PANEL_WAIT_MS: u64 = 300;
-/// 面板退出后的焦点稳定期：覆盖 WM 将焦点切回目标窗口的时间
-const PASTE_SETTLE_MS: u64 = 100;
+/// 面板退出后的焦点稳定期：对齐参考实现 cliphistd.py 的 60ms 注入前延迟
+const PASTE_SETTLE_MS: u64 = 60;
+/// 面板退出判定的最小保护期：给 X 服务器处理焦点切换起步的时间
+const PASTE_PANEL_MIN_MS: u64 = 25;
 
 /// 临时诊断：环境变量 W10TM_CLIP_DEBUG=1 时打印粘回链路各阶段耗时
 fn dbg_clip(msg: &str) {
@@ -323,6 +333,7 @@ fn run() {
     let mut merge: Option<(u64, Instant)> = None;
     let mut content_round: u32 = 0;
     let mut round: u32 = OWNER_POLL_ROUNDS; // 首轮立即采当前剪贴板
+    let mut child_reap_pending = false; // 本轮回是否收割到子进程退出（粘回即时触发信号）
 
     loop {
         if MONITOR_STOP.load(Ordering::SeqCst) {
@@ -471,19 +482,18 @@ fn run() {
             }
         }
 
-        // ---- 粘回延时触发 ----
-        // 面板写完 paste_cmd.json 后立即退出，焦点回到目标窗口。
-        // 延时 400ms：(1) 给 selection owner 登记留时间
-        // (2) 等待面板进程退出 + X 服务器将焦点切回目标窗口。
-        // 然后用 XTest 直连 libXtst 注入 Ctrl+V（不依赖 xdotool）。
-        // 注意：这里只清 paste_trigger，serving 必须保留，以应答随后到达的
-        // SelectionRequest（详见 ServingPaste 说明）。
+        // ---- 粘回延时触发（面板退出事件驱动 + 短稳定期）----
+        // 借鉴 UKUI cliphistd.py：事件驱动计时而非固定轮询，注入前主动确认
+        // 面板已退出。reap_children 收割到面板退出是天然即时信号，避免
+        // 被 120ms 轮询粒度拖慢；面板退出后做短稳定期（对齐参考实现的
+        // 60ms 注入前延迟），整体延迟由约 240ms 降至约 130ms 以内。
         if let Some(p) = paste_trigger.as_ref() {
             match p.phase {
                 PastePhase::WaitingPanel => {
-                    // 面板写完命令文件后立即退出；等其真正消失后再注入，
-                    // 避免面板还占着焦点时注入导致 Ctrl+V 落到面板上。
-                    if !panel_alive() && p.since.elapsed() >= Duration::from_millis(60) {
+                    // 面板写完命令文件后立即 process::exit；收割到其退出即
+                    // 可推进，不必空等固定时长。
+                    let panel_exited = !panel_alive() || child_reap_pending;
+                    if panel_exited && p.since.elapsed() >= Duration::from_millis(PASTE_PANEL_MIN_MS) {
                         if let Some(t) = paste_trigger.as_mut() {
                             t.phase = PastePhase::Settling;
                             t.since = Instant::now();
@@ -543,10 +553,16 @@ fn run() {
             }
         }
 
-        // 收割退出的面板进程，防僵尸堆积干扰判活
-        reap_children();
+        // 收割退出的面板进程，防僵尸堆积干扰判活；其退出是粘回的即时触发信号
+        child_reap_pending = reap_children();
 
-        std::thread::sleep(Duration::from_millis(POLL_MS));
+        // 粘回活跃期（有待注入触发）缩短轮询粒度，降低等待抖动
+        let poll = if paste_trigger.is_some() {
+            POLL_MS_PASTE
+        } else {
+            POLL_MS
+        };
+        std::thread::sleep(Duration::from_millis(poll));
     }
     // 释放热键 grab 由连接关闭自动完成
 }
