@@ -1256,6 +1256,7 @@ impl MetricSource for ProcStatCollector {
             cpu.arch = match std::env::consts::ARCH {
                 "x86_64" => "x64",
                 "aarch64" => "ARM64",
+                "loongarch64" => "LoongArch64",
                 other => other,
             }
             .to_string();

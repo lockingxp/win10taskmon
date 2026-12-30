@@ -71,7 +71,27 @@ cargo install cargo-deb
 cargo deb
 ```
 
-生成 `target/debian/win10taskmon_0.1.0-1_amd64.deb`，含 `/usr/bin/win10taskmon`、桌面入口、图标。x86_64 必交；arm64 用 `cargo deb --target aarch64-unknown-linux-gnu`（glibc 基线 2.17，麒麟 V10 的 2.28/2.31 满足）。
+生成 `target/debian/win10taskmon_0.1.0-1_amd64.deb`，含 `/usr/bin/win10taskmon`、`taskbar_panel`、`clipboard_panel`、桌面入口、五档图标与 polkit 策略。三个架构均以 glibc 2.28 sysroot 链接，依赖 `libc6 (>= 2.28)`，覆盖银河麒麟 V10 SP1（2.28）及 2403/SP2（2.31）及以上：
+
+```bash
+cargo deb                                        # amd64（x86_64）
+cargo deb --target aarch64-unknown-linux-gnu     # arm64
+cargo deb --target loongarch64-unknown-linux-gnu # loong64
+```
+
+## 国产平台适配矩阵
+
+程序主体无内联汇编、无 `cpuid`/`rdmsr` 直读，硬件信息全部经 `/proc`、`/sys/class/hwmon`、`/sys/devices/system/cpu` 等标准 Linux 接口采集，与指令集架构解耦；依赖均为纯 Rust（iced/tiny-skia 在非 x86/ARM 架构退回 scalar 渲染，x11rb 走纯 Rust X11 协议）。因此同一套代码可交叉编译到多个国产架构，差异仅在于 Rust 目标三元组与 glibc 基线。
+
+| 平台 | 指令集架构 | Rust target | 适配状态 | 说明 |
+|---|---|---|---|---|
+| 兆芯 Zhaoxin | x86_64 | `x86_64-unknown-linux-gnu` | 已适配（`amd64` 包） | 主要目标平台 KX-7000；温度取 `zhaoxin_cputemp`，详见下方适配边界 |
+| 海光 Hygon | x86_64 | `x86_64-unknown-linux-gnu` | 已适配（`amd64` 包直接可用） | 海光基于 x86_64（AMD Zen 授权），与兆芯同属 x86-64 ABI，`amd64` 包无需改动即可安装；CPU 温度走通用 `coretemp`/`k10temp` 等主线 hwmon 驱动，程序按驱动名自适应，无需平台特化 |
+| 飞腾 Phytium / 鲲鹏 Kunpeng | ARM64 | `aarch64-unknown-linux-gnu` | 已适配（`arm64` 包） | 标准 AArch64 Linux ABI |
+| 龙芯 LoongArch（3A5000/3C5000/3A6000） | LoongArch64 | `loongarch64-unknown-linux-gnu`（Tier 2） | 已适配（`loong64` 包） | 自主指令集，Rust 官方 Tier 2 支持；以龙芯官方 Loongnix 源 glibc 2.28 sysroot 交叉构建，CPU 架构名在性能页显示为 `LoongArch64` |
+| 申威 Sunway | SW64 | 无 | **不适配** | 申威为自主 SW64 指令集，Rust 官方工具链与上游 crates（iced/tiny-skia/x11rb 等）均无 SW64 目标支持，且无对应交叉工具链与系统级 X11/GNOME 生态；需要为 Rust 编译器新增后端并改造全部依赖的底层汇编/原子操作，工作量与风险远超本项目范围，故不提供该架构构建 |
+
+**依赖基线**：所有包统一以 glibc 2.28 sysroot 链接（Debian buster / 龙芯 Loongnix 官方源），`Depends: libc6 (>= 2.28)`，可覆盖麒麟 V10 SP1 及更新版本。交叉构建方式见仓库历史中的免 root sysroot 流程（下载交叉编译器与目标 libc 包解压为独立 sysroot，通过 `--sysroot` + 前置 `-L` 链接，避免宿主高版本 libc 串入）。
 
 ## 配置
 
