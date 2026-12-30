@@ -23,6 +23,52 @@
 - **菜单栏与热键**：顶部 `文件(F) | 选项(O) | 查看(V)` 对齐 Win10 原生顺序与级联结构；`Ctrl+Shift+Esc` 全局唤出主程序，`Super+V` 呼出剪贴板历史。
 - **诊断子命令**：`win10taskmon diagnose` 只读输出 CPU 身份、内核配置、传感器清单与 lockdown/MSR 状态。
 
+## 实机截图
+
+以下均为银河麒麟 V10 / 兆芯 KX-7000 本机实机运行截图（当前版本）。
+
+### 任务管理器主界面
+
+| 进程页（默认） | 进程行右键菜单（结束进程 / 结束进程树） |
+|---|---|
+| <img src="docs/screenshots/01-processes.png" width="360"/> | <img src="docs/screenshots/02-process-context.png" width="360"/> |
+
+| 性能页 · CPU（每核温度 + 内核/温度曲线） | 性能页 · 内存（1024 进制 15.6 GB） |
+|---|---|
+| <img src="docs/screenshots/03-performance-cpu.png" width="360"/> | <img src="docs/screenshots/04-performance-memory.png" width="360"/> |
+
+| 性能页 · 磁盘（SSD 0） | 性能页 · 网络（以太网） |
+|---|---|
+| <img src="docs/screenshots/05-performance-disk.png" width="360"/> | <img src="docs/screenshots/06-performance-network.png" width="360"/> |
+
+| 性能页 · GPU（2×2 网格 + 专用/共享显存） | 服务页 |
+|---|---|
+| <img src="docs/screenshots/07-performance-gpu.png" width="360"/> | <img src="docs/screenshots/08-services.png" width="360"/> |
+
+| 用户页 | 历史页（24 小时 / 7 天 / 30 天统计） |
+|---|---|
+| <img src="docs/screenshots/09-users.png" width="360"/> | <img src="docs/screenshots/10-history.png" width="360"/> |
+
+### 菜单
+
+| 选项(O) 菜单 | 「设置默认选项卡」级联子菜单 |
+|---|---|
+| <img src="docs/screenshots/11-menu-options.png" width="360"/> | <img src="docs/screenshots/12-menu-cascade.png" width="360"/> |
+
+### 剪贴板历史（`Super+V`）
+
+| Win10 原生精简版（单列 70px 行） | 设置视图（样式 / 热键 / 历史策略） |
+|---|---|
+| <img src="docs/screenshots/13-clipboard-native.png" width="300"/> | <img src="docs/screenshots/14-clipboard-settings.png" width="300"/> |
+
+增强版（三列卡片 + 页签 + 搜索 + 状态栏）：
+
+<img src="docs/screenshots/15-clipboard-enhanced.png" width="480"/>
+
+### 任务栏信息面板
+
+<img src="docs/screenshots/16-taskbar-panel.png" width="386"/>
+
 ## 安装与平台支持
 
 从 [Releases](https://github.com/lockingxp/win10taskmon/releases/tag/v0.1.0) 按 CPU 架构下载 `.deb` 安装：
