@@ -93,6 +93,11 @@ cargo deb --target loongarch64-unknown-linux-gnu # loong64
 
 **依赖基线**：所有包统一以 glibc 2.28 sysroot 链接（Debian buster / 龙芯 Loongnix 官方源），`Depends: libc6 (>= 2.28)`，可覆盖麒麟 V10 SP1 及更新版本。交叉构建方式见仓库历史中的免 root sysroot 流程（下载交叉编译器与目标 libc 包解压为独立 sysroot，通过 `--sysroot` + 前置 `-L` 链接，避免宿主高版本 libc 串入）。
 
+**验证边界（重要）**：
+
+- `amd64`：在本机（兆芯 x86_64，银河麒麟 V10）完成编译、单元测试与实机运行验证。
+- `arm64` 与 `loong64`：由于构建机为 x86_64，且没有对应架构的真机或 QEMU 系统镜像，这两个包**仅完成「编译通过 + ELF 架构与符号版本（GLIBC_2.28）校验 + deb 元数据与依赖校验」**，**无法做实机运行验证**。其运行时行为（如硬件传感器/sysfs 路径、X11 与剪贴板交互）需在目标真机上首次部署时确认；如发现问题请反馈具体平台与日志。
+
 ## 配置
 
 `~/.config/win10taskmon/win10taskmon.conf`（UI 内开关会即时写回）：
