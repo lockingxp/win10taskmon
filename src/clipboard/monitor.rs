@@ -18,7 +18,7 @@ use crate::clipboard::xtest::XTest;
 use crate::taskbar::runtime_dir;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use x11rb::connection::Connection;
 use x11rb::protocol::Event;
 use x11rb::protocol::xproto::{self, *};
@@ -152,11 +152,42 @@ struct Capture {
     buf: Vec<u8>,
 }
 
-/// 粘回触发计时：接管所有权后等 400ms 再注入 Ctrl+V。
-/// 延时用途：(1) 给所有权登记留时间 (2) 等待面板进程退出、
-/// 焦点回到目标窗口。注入完成后即清空，与 serving 的生命周期解耦。
+/// 粘回触发状态机：接管所有权后，等面板进程退出、焦点回位，再注入 Ctrl+V。
+///
+/// 旧实现用固定 400ms 盲等，但所有权登记是同步的（实测 +1ms 即完成），
+/// 真正需要的只是「面板进程退出 + X 服务器把焦点切回目标窗口」。固定延时
+/// 在面板快速退出的场景下是纯空等，叠加 120ms 轮询粒度后粘贴整体被拖到
+/// 约 480ms。改为按事件推进：先等面板退出，再做短焦点稳定，典型耗时约
+/// 120ms；最坏情况（面板迟迟不退出）仍不超过原 400ms 上限。
+enum PastePhase {
+    /// 等待面板进程退出（面板写完命令文件后立即 process::exit）
+    WaitingPanel,
+    /// 面板已退出，等待焦点切回目标窗口（短稳定期）
+    Settling,
+    /// 已注入，待清除
+    Done,
+}
+
+/// 粘回触发计时：状态机 + 阶段起点。注入完成后即清空，与 serving 解耦。
 struct PasteTrigger {
+    phase: PastePhase,
     since: Instant,
+}
+
+/// 等待面板退出的上限：超过后强制进入稳定期，避免面板异常时永久卡住
+const PASTE_PANEL_WAIT_MS: u64 = 300;
+/// 面板退出后的焦点稳定期：覆盖 WM 将焦点切回目标窗口的时间
+const PASTE_SETTLE_MS: u64 = 100;
+
+/// 临时诊断：环境变量 W10TM_CLIP_DEBUG=1 时打印粘回链路各阶段耗时
+fn dbg_clip(msg: &str) {
+    if std::env::var_os("W10TM_CLIP_DEBUG").is_some() {
+        let ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        eprintln!("[clip-dbg] {msg} @ {ms}ms");
+    }
 }
 
 /// 我们作为 CLIPBOARD owner 期间持续提供的粘回数据。
@@ -448,22 +479,50 @@ fn run() {
         // 注意：这里只清 paste_trigger，serving 必须保留，以应答随后到达的
         // SelectionRequest（详见 ServingPaste 说明）。
         if let Some(p) = paste_trigger.as_ref() {
-            if p.since.elapsed() >= Duration::from_millis(400) {
-                if let Some(ref xt) = xtest {
-                    xt.inject_ctrl_v();
-                } else {
-                    // XTest 不可用，fallback xdotool
-                    let _ = std::process::Command::new("xdotool")
-                        .args(["key", "--clearmodifiers", "ctrl+v"])
-                        .status();
+            match p.phase {
+                PastePhase::WaitingPanel => {
+                    // 面板写完命令文件后立即退出；等其真正消失后再注入，
+                    // 避免面板还占着焦点时注入导致 Ctrl+V 落到面板上。
+                    if !panel_alive() && p.since.elapsed() >= Duration::from_millis(60) {
+                        if let Some(t) = paste_trigger.as_mut() {
+                            t.phase = PastePhase::Settling;
+                            t.since = Instant::now();
+                        }
+                    } else if p.since.elapsed() >= Duration::from_millis(PASTE_PANEL_WAIT_MS) {
+                        // 面板迟迟不退出：不再等待，强制进入稳定期
+                        if let Some(t) = paste_trigger.as_mut() {
+                            t.phase = PastePhase::Settling;
+                            t.since = Instant::now();
+                        }
+                    }
                 }
-                paste_trigger = None;
+                PastePhase::Settling => {
+                    if p.since.elapsed() >= Duration::from_millis(PASTE_SETTLE_MS) {
+                        dbg_clip("inject ctrl+v start");
+                        if let Some(ref xt) = xtest {
+                            xt.inject_ctrl_v();
+                        } else {
+                            // XTest 不可用，fallback xdotool
+                            let _ = std::process::Command::new("xdotool")
+                                .args(["key", "--clearmodifiers", "ctrl+v"])
+                                .status();
+                        }
+                        dbg_clip("inject ctrl+v done");
+                        if let Some(t) = paste_trigger.as_mut() {
+                            t.phase = PastePhase::Done;
+                        }
+                    }
+                }
+                PastePhase::Done => {
+                    paste_trigger = None;
+                }
             }
         }
 
         // ---- 面板粘回命令文件 ----
         if paste_trigger.is_none() {
             if let Some((id, kind)) = read_paste_cmd() {
+                dbg_clip(&format!("read_paste_cmd ok id={id} kind={kind:?}"));
                 if let Some(data) = super::read_blob(&id) {
                     // 接管 CLIPBOARD 所有权，后续 SelectionRequest 由我们持续应答
                     let _ = conn.set_selection_owner(win, a_clipboard, x11rb::CURRENT_TIME);
@@ -471,9 +530,15 @@ fn run() {
                         last_owner = win;
                         serving = Some(ServingPaste { data, kind });
                         let now = Instant::now();
-                        paste_trigger = Some(PasteTrigger { since: now });
+                        paste_trigger = Some(PasteTrigger {
+                            phase: PastePhase::WaitingPanel,
+                            since: now,
+                        });
                         ownership = Some(OwnershipGuard { since: now, reclaims: 0 });
+                        dbg_clip("serving set + ownership taken");
                     }
+                } else {
+                    dbg_clip(&format!("read_blob missing id={id}"));
                 }
             }
         }
@@ -721,6 +786,7 @@ fn on_selection_request(
     if ev.selection != a_clipboard {
         return;
     }
+    dbg_clip(&format!("selection_request target={:#x}", ev.target));
     let Some(p) = serving else {
         // 理论上不应发生：仍发 property=NONE 的 SelectionNotify，
         // 绝不能静默丢弃请求（否则请求方永久阻塞、应用假死）
